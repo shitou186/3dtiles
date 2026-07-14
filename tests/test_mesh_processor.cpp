@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -275,6 +277,260 @@ void concurrent_ktx2_requests_are_serialized_safely() {
     assert(std::all_of(results.begin(), results.end(), [](bool result) { return result; }));
 }
 
+osg::ref_ptr<osg::Geometry> make_grid_geometry() {
+    osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+    osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+    for (int y = 0; y < 3; ++y) {
+        for (int x = 0; x < 3; ++x) {
+            vertices->push_back(
+                osg::Vec3(static_cast<float>(x), static_cast<float>(y), 0.0f));
+        }
+    }
+    geometry->setVertexArray(vertices);
+
+    const std::uint32_t grid_indices[] = {
+        0, 1, 4, 0, 4, 3,
+        1, 2, 5, 1, 5, 4,
+        3, 4, 7, 3, 7, 6,
+        4, 5, 8, 4, 8, 7,
+    };
+    osg::ref_ptr<osg::DrawElementsUInt> triangles =
+        new osg::DrawElementsUInt(GL_TRIANGLES);
+    triangles->insert(triangles->end(), std::begin(grid_indices),
+                      std::end(grid_indices));
+    geometry->addPrimitiveSet(triangles);
+    return geometry;
+}
+
+void primitive_simplification_does_not_modify_source_geometry() {
+    osg::ref_ptr<osg::Geometry> geometry = make_grid_geometry();
+    osg::PrimitiveSet* original = geometry->getPrimitiveSet(0);
+    const std::size_t original_count = original->getNumIndices();
+
+    NormalizedPrimitive normalized;
+    assert(ExtractTriangleIndices(
+               original, geometry->getVertexArray()->getNumElements(), normalized) !=
+           PrimitiveConversionStatus::Invalid);
+
+    SimplificationParams params;
+    params.enable_simplification = true;
+    params.target_ratio = 0.25f;
+    params.target_error = 1.0f;
+    PrimitiveSimplificationResult result =
+        SimplifyPrimitiveCandidate(*geometry, normalized, params);
+
+    assert(result.decision == SimplificationDecision::Adopted);
+    assert(result.indices.size() < original_count);
+    assert(geometry->getPrimitiveSet(0) == original);
+    assert(original->getNumIndices() == original_count);
+}
+
+void primitive_simplification_failures_are_local_to_each_candidate() {
+    osg::ref_ptr<osg::Geometry> geometry = make_grid_geometry();
+    osg::PrimitiveSet* valid_source = geometry->getPrimitiveSet(0);
+    const std::size_t valid_source_count = valid_source->getNumIndices();
+
+    osg::ref_ptr<osg::DrawElementsUInt> invalid_source =
+        new osg::DrawElementsUInt(GL_TRIANGLES);
+    invalid_source->push_back(0);
+    invalid_source->push_back(1);
+    invalid_source->push_back(99);
+    geometry->addPrimitiveSet(invalid_source);
+    const std::size_t invalid_source_count = invalid_source->getNumIndices();
+
+    NormalizedPrimitive valid;
+    assert(ExtractTriangleIndices(
+               valid_source, geometry->getVertexArray()->getNumElements(), valid) !=
+           PrimitiveConversionStatus::Invalid);
+    NormalizedPrimitive invalid;
+    invalid.indices = {0, 1, 99};
+
+    SimplificationParams params;
+    params.enable_simplification = true;
+    params.target_ratio = 0.25f;
+    params.target_error = 1.0f;
+    const PrimitiveSimplificationResult valid_result =
+        SimplifyPrimitiveCandidate(*geometry, valid, params);
+    const PrimitiveSimplificationResult invalid_result =
+        SimplifyPrimitiveCandidate(*geometry, invalid, params);
+
+    assert(valid_result.decision == SimplificationDecision::Adopted);
+    assert(invalid_result.decision == SimplificationDecision::Invalid);
+    assert(geometry->getPrimitiveSet(0) == valid_source);
+    assert(geometry->getPrimitiveSet(1) == invalid_source.get());
+    assert(valid_source->getNumIndices() == valid_source_count);
+    assert(invalid_source->getNumIndices() == invalid_source_count);
+}
+
+void primitive_simplification_only_validates_referenced_vertex_domains() {
+    osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+    osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+    for (int domain = 0; domain < 2; ++domain) {
+        for (int y = 0; y < 3; ++y) {
+            for (int x = 0; x < 3; ++x) {
+                vertices->push_back(osg::Vec3(
+                    static_cast<float>(domain * 10 + x),
+                    static_cast<float>(y), 0.0f));
+            }
+        }
+    }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    vertices->at(9).x() = nan;
+    geometry->setVertexArray(vertices);
+
+    osg::ref_ptr<osg::Vec3Array> normals = new osg::Vec3Array();
+    normals->resize(vertices->size());
+    std::fill(normals->begin(), normals->end(), osg::Vec3(0.0f, 0.0f, 1.0f));
+    normals->at(10).x() = nan;
+    geometry->setNormalArray(normals);
+
+    const std::uint32_t local_grid_indices[] = {
+        0, 1, 4, 0, 4, 3,
+        1, 2, 5, 1, 5, 4,
+        3, 4, 7, 3, 7, 6,
+        4, 5, 8, 4, 8, 7,
+    };
+    for (std::uint32_t base : {0u, 9u}) {
+        osg::ref_ptr<osg::DrawElementsUInt> triangles =
+            new osg::DrawElementsUInt(GL_TRIANGLES);
+        for (std::uint32_t index : local_grid_indices) {
+            triangles->push_back(base + index);
+        }
+        geometry->addPrimitiveSet(triangles);
+    }
+
+    osg::PrimitiveSet* source_a = geometry->getPrimitiveSet(0);
+    osg::PrimitiveSet* source_b = geometry->getPrimitiveSet(1);
+    const std::size_t source_a_count = source_a->getNumIndices();
+    const std::size_t source_b_count = source_b->getNumIndices();
+    NormalizedPrimitive primitive_a;
+    NormalizedPrimitive primitive_b;
+    assert(ExtractTriangleIndices(source_a, vertices->size(), primitive_a) !=
+           PrimitiveConversionStatus::Invalid);
+    assert(ExtractTriangleIndices(source_b, vertices->size(), primitive_b) !=
+           PrimitiveConversionStatus::Invalid);
+
+    SimplificationParams params;
+    params.enable_simplification = true;
+    params.target_ratio = 0.25f;
+    params.target_error = 1.0f;
+
+    const PrimitiveSimplificationResult a_then_b_a =
+        SimplifyPrimitiveCandidate(*geometry, primitive_a, params);
+    const PrimitiveSimplificationResult a_then_b_b =
+        SimplifyPrimitiveCandidate(*geometry, primitive_b, params);
+    const PrimitiveSimplificationResult b_then_a_b =
+        SimplifyPrimitiveCandidate(*geometry, primitive_b, params);
+    const PrimitiveSimplificationResult b_then_a_a =
+        SimplifyPrimitiveCandidate(*geometry, primitive_a, params);
+
+    assert(a_then_b_a.decision == SimplificationDecision::Adopted);
+    assert(b_then_a_a.decision == SimplificationDecision::Adopted);
+    assert(a_then_b_a.indices == b_then_a_a.indices);
+    assert(a_then_b_b.decision == SimplificationDecision::Invalid);
+    assert(b_then_a_b.decision == SimplificationDecision::Invalid);
+
+    assert(geometry->getVertexArray() == vertices.get());
+    assert(geometry->getNormalArray() == normals.get());
+    assert(geometry->getPrimitiveSet(0) == source_a);
+    assert(geometry->getPrimitiveSet(1) == source_b);
+    assert(source_a->getNumIndices() == source_a_count);
+    assert(source_b->getNumIndices() == source_b_count);
+    assert(std::isnan(vertices->at(9).x()));
+    assert(std::isnan(normals->at(10).x()));
+
+    // A short attribute tail is valid for A when it covers every index A uses;
+    // B still fails because its own global indices cannot read those arrays.
+    vertices->at(9).x() = 10.0f;
+    osg::ref_ptr<osg::Vec3Array> short_normals = new osg::Vec3Array();
+    short_normals->resize(9);
+    std::fill(short_normals->begin(), short_normals->end(),
+              osg::Vec3(0.0f, 0.0f, 1.0f));
+    osg::ref_ptr<osg::Vec2Array> short_texcoords = new osg::Vec2Array();
+    short_texcoords->resize(9);
+    std::fill(short_texcoords->begin(), short_texcoords->end(),
+              osg::Vec2(0.0f, 0.0f));
+    geometry->setNormalArray(short_normals);
+    geometry->setTexCoordArray(0, short_texcoords);
+
+    const PrimitiveSimplificationResult short_attributes_a =
+        SimplifyPrimitiveCandidate(*geometry, primitive_a, params);
+    const PrimitiveSimplificationResult short_attributes_b =
+        SimplifyPrimitiveCandidate(*geometry, primitive_b, params);
+    assert(short_attributes_a.decision == SimplificationDecision::Adopted);
+    assert(short_attributes_b.decision == SimplificationDecision::Invalid);
+    assert(geometry->getNormalArray() == short_normals.get());
+    assert(geometry->getTexCoordArray(0) == short_texcoords.get());
+    assert(short_normals->size() == 9);
+    assert(short_texcoords->size() == 9);
+    assert(geometry->getPrimitiveSet(0) == source_a);
+    assert(geometry->getPrimitiveSet(1) == source_b);
+    assert(source_a->getNumIndices() == source_a_count);
+    assert(source_b->getNumIndices() == source_b_count);
+}
+
+void primitive_simplification_reports_disabled_and_unchanged_candidates() {
+    osg::ref_ptr<osg::Geometry> geometry = make_grid_geometry();
+    NormalizedPrimitive normalized;
+    assert(ExtractTriangleIndices(
+               geometry->getPrimitiveSet(0),
+               geometry->getVertexArray()->getNumElements(), normalized) !=
+           PrimitiveConversionStatus::Invalid);
+
+    SimplificationParams disabled;
+    const PrimitiveSimplificationResult disabled_result =
+        SimplifyPrimitiveCandidate(*geometry, normalized, disabled);
+    assert(disabled_result.decision == SimplificationDecision::Disabled);
+
+    SimplificationParams unchanged;
+    unchanged.enable_simplification = true;
+    unchanged.target_ratio = 1.0f;
+    unchanged.target_error = 1.0f;
+    const PrimitiveSimplificationResult unchanged_result =
+        SimplifyPrimitiveCandidate(*geometry, normalized, unchanged);
+    assert(unchanged_result.decision == SimplificationDecision::Unchanged);
+    assert(unchanged_result.indices == normalized.indices);
+}
+
+void primitive_simplification_rejects_mismatched_and_non_finite_attributes() {
+    osg::ref_ptr<osg::Geometry> geometry = make_grid_geometry();
+    NormalizedPrimitive normalized;
+    assert(ExtractTriangleIndices(
+               geometry->getPrimitiveSet(0),
+               geometry->getVertexArray()->getNumElements(), normalized) !=
+           PrimitiveConversionStatus::Invalid);
+
+    osg::ref_ptr<osg::Vec3Array> short_normals = new osg::Vec3Array();
+    short_normals->push_back({0.0f, 0.0f, 1.0f});
+    geometry->setNormalArray(short_normals);
+
+    SimplificationParams params;
+    params.enable_simplification = true;
+    params.target_ratio = 0.25f;
+    params.target_error = 1.0f;
+    const PrimitiveSimplificationResult mismatched =
+        SimplifyPrimitiveCandidate(*geometry, normalized, params);
+    assert(mismatched.decision == SimplificationDecision::Invalid);
+
+    osg::ref_ptr<osg::Vec2Array> wrong_normal_type = new osg::Vec2Array();
+    wrong_normal_type->resize(
+        geometry->getVertexArray()->getNumElements(), osg::Vec2(0.0f, 1.0f));
+    geometry->setNormalArray(wrong_normal_type);
+    const PrimitiveSimplificationResult unreadable =
+        SimplifyPrimitiveCandidate(*geometry, normalized, params);
+    assert(unreadable.decision == SimplificationDecision::Invalid);
+
+    geometry->setNormalArray(nullptr);
+    auto* vertices = dynamic_cast<osg::Vec3Array*>(geometry->getVertexArray());
+    assert(vertices);
+    const osg::Vec3 original_vertex = vertices->front();
+    vertices->front().x() = std::numeric_limits<float>::quiet_NaN();
+    const PrimitiveSimplificationResult non_finite =
+        SimplifyPrimitiveCandidate(*geometry, normalized, params);
+    assert(non_finite.decision == SimplificationDecision::Invalid);
+    vertices->front() = original_vertex;
+}
+
 void non_triangle_geometry_is_rejected_without_mutation() {
     osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
     osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
@@ -492,6 +748,11 @@ int main() {
     padded_rgb_texture_falls_back_to_jpeg();
     valid_rgba_data_produces_a_ktx2_file();
     concurrent_ktx2_requests_are_serialized_safely();
+    primitive_simplification_does_not_modify_source_geometry();
+    primitive_simplification_failures_are_local_to_each_candidate();
+    primitive_simplification_only_validates_referenced_vertex_domains();
+    primitive_simplification_reports_disabled_and_unchanged_candidates();
+    primitive_simplification_rejects_mismatched_and_non_finite_attributes();
     non_triangle_geometry_is_rejected_without_mutation();
     every_triangle_primitive_is_processed_without_replacing_vertices();
     draco_rejects_multiple_primitive_sets_instead_of_reusing_first_stream();

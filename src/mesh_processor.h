@@ -62,6 +62,29 @@ PrimitiveConversionStatus ExtractTriangleIndices(
     std::size_t vertex_count,
     NormalizedPrimitive& output);
 
+enum class SimplificationDecision {
+    Disabled,
+    Adopted,
+    Unchanged,
+    Invalid,
+    Failed,
+};
+
+struct PrimitiveSimplificationResult {
+    SimplificationDecision decision = SimplificationDecision::Disabled;
+    std::vector<std::uint32_t> indices;
+};
+
+// Build a simplification candidate for exactly one normalized primitive. The
+// Geometry and all of its arrays/PrimitiveSets are immutable source data: this
+// function works only on copies and leaves adoption to the caller. Invalid or
+// failed candidates therefore remain local to this call and cannot suppress a
+// successful candidate produced for another primitive in the same Geometry.
+PrimitiveSimplificationResult SimplifyPrimitiveCandidate(
+    const osg::Geometry& geometry,
+    const NormalizedPrimitive& primitive,
+    const SimplificationParams& params);
+
 
 // Function to compress image data to KTX2 using Basis Universal
 bool IsValidKtx2Data(const std::vector<unsigned char>& data);

@@ -597,6 +597,165 @@ bool optimize_and_simplify_mesh(
     return true;
 }
 
+PrimitiveSimplificationResult SimplifyPrimitiveCandidate(
+    const osg::Geometry& geometry,
+    const NormalizedPrimitive& primitive,
+    const SimplificationParams& params) {
+    PrimitiveSimplificationResult result;
+    if (!params.enable_simplification) {
+        return result;
+    }
+    result.decision = SimplificationDecision::Invalid;
+
+    // Validate all deterministic caller/source errors before invoking
+    // meshoptimizer. A later false return from optimize_and_simplify_mesh can
+    // then be classified as an operational Failed result instead of conflating
+    // malformed input with an optimizer failure.
+    if (primitive.indices.empty() || primitive.indices.size() % 3 != 0 ||
+        !std::isfinite(params.target_ratio) || params.target_ratio <= 0.0f ||
+        params.target_ratio > 1.0f || !std::isfinite(params.target_error) ||
+        params.target_error < 0.0f || params.target_error > 1.0f) {
+        return result;
+    }
+
+    const auto* vertex_array =
+        dynamic_cast<const osg::Vec3Array*>(geometry.getVertexArray());
+    if (!vertex_array || vertex_array->empty()) {
+        return result;
+    }
+    const std::size_t vertex_count = vertex_array->size();
+
+    const osg::Array* normal_source = geometry.getNormalArray();
+    const osg::Array* texcoord_source = geometry.getTexCoordArray(0);
+    const auto* normal_array = dynamic_cast<const osg::Vec3Array*>(normal_source);
+    const auto* texcoord_array = dynamic_cast<const osg::Vec2Array*>(texcoord_source);
+
+    // An attached array of an unreadable type is malformed regardless of its
+    // length. Absence remains optional, matching the legacy path.
+    if ((normal_source && !normal_array) ||
+        (texcoord_source && !texcoord_array)) {
+        return result;
+    }
+
+    // Keep the full global index space because meshoptimizer consumes the
+    // normalized primitive's original global indices. The mask identifies the
+    // only slots owned by this candidate; all other Geometry vertices belong to
+    // other primitives and must not participate in this call's validation.
+    std::vector<unsigned char> referenced(vertex_count, 0);
+    for (std::uint32_t index : primitive.indices) {
+        if (static_cast<std::size_t>(index) >= vertex_count ||
+            index > std::numeric_limits<unsigned int>::max()) {
+            return result;
+        }
+        referenced[index] = 1;
+    }
+
+    // Attribute arrays need only cover the vertices actually used by this
+    // primitive. A short normal/UV tail that is referenced exclusively by a
+    // different primitive cannot invalidate the current candidate; an index
+    // this primitive does reference must still be readable.
+    for (std::size_t index = 0; index < vertex_count; ++index) {
+        if (!referenced[index]) {
+            continue;
+        }
+        if (params.preserve_normals && normal_array &&
+            index >= normal_array->size()) {
+            return result;
+        }
+        if (params.preserve_texture_coords && texcoord_array &&
+            index >= texcoord_array->size()) {
+            return result;
+        }
+    }
+
+    SimplificationParams effective_params = params;
+    effective_params.preserve_normals =
+        params.preserve_normals && normal_array != nullptr;
+    effective_params.preserve_texture_coords =
+        params.preserve_texture_coords && texcoord_array != nullptr;
+
+    // Geometry is immutable input. Copy positions, optional attributes, and
+    // normalized indices into call-local working buffers; meshoptimizer never
+    // receives a pointer into an OSG array or PrimitiveSet. This is the key
+    // boundary that makes per-primitive fallback independent and prevents a
+    // failed candidate from partially rewriting shared Geometry state.
+    //
+    // Unreferenced slots deliberately retain VertexData's finite zero defaults.
+    // The legacy optimizer helper validates its entire working array, but only
+    // indices in this primitive reach meshoptimizer. Finite placeholders keep
+    // unrelated NaN data from poisoning this candidate without remapping the
+    // primitive's global index domain.
+    std::vector<VertexData> working_vertices(vertex_count);
+    for (std::size_t i = 0; i < vertex_count; ++i) {
+        if (!referenced[i]) {
+            continue;
+        }
+        const osg::Vec3& position = vertex_array->at(i);
+        VertexData& vertex = working_vertices[i];
+        vertex.x = position.x();
+        vertex.y = position.y();
+        vertex.z = position.z();
+        if (effective_params.preserve_normals) {
+            const osg::Vec3& normal = normal_array->at(i);
+            vertex.nx = normal.x();
+            vertex.ny = normal.y();
+            vertex.nz = normal.z();
+        }
+        if (effective_params.preserve_texture_coords) {
+            const osg::Vec2& texcoord = texcoord_array->at(i);
+            vertex.u = texcoord.x();
+            vertex.v = texcoord.y();
+        }
+        if (!is_finite_vertex(vertex, effective_params)) {
+            return result;
+        }
+    }
+
+    std::vector<unsigned int> working_indices(
+        primitive.indices.begin(), primitive.indices.end());
+    const std::vector<unsigned int> original_indices = working_indices;
+    std::size_t working_vertex_count = working_vertices.size();
+    std::vector<unsigned int> simplified_indices;
+    std::size_t simplified_index_count = 0;
+    if (!optimize_and_simplify_mesh(
+            working_vertices, working_vertex_count, working_indices,
+            working_indices.size(), simplified_indices,
+            simplified_index_count, effective_params)) {
+        result.decision = SimplificationDecision::Failed;
+        return result;
+    }
+
+    // Treat any unusable optimizer output as a local operational failure. No
+    // caller-visible indices are exposed in this state, so another primitive's
+    // valid candidate can still be considered and adopted independently.
+    if (simplified_indices.empty() ||
+        simplified_indices.size() != simplified_index_count ||
+        simplified_indices.size() % 3 != 0 ||
+        simplified_indices.size() > original_indices.size() ||
+        !std::all_of(simplified_indices.begin(), simplified_indices.end(),
+                     [vertex_count](unsigned int index) {
+                         return static_cast<std::size_t>(index) < vertex_count;
+                     })) {
+        result.decision = SimplificationDecision::Failed;
+        return result;
+    }
+
+    // Adoption is deliberately stricter than optimizer success: only a valid,
+    // non-empty triangle list with a strictly smaller index count may replace
+    // the normalized source. Equal/reordered output is reported as Unchanged
+    // and the original normalized order is retained.
+    if (simplified_indices.size() >= original_indices.size() ||
+        simplified_indices == original_indices) {
+        result.decision = SimplificationDecision::Unchanged;
+        result.indices = primitive.indices;
+        return result;
+    }
+
+    result.decision = SimplificationDecision::Adopted;
+    result.indices.assign(simplified_indices.begin(), simplified_indices.end());
+    return result;
+}
+
 // Function to simplify mesh geometry using meshoptimizer
 bool simplify_mesh_geometry(osg::Geometry* geometry, const SimplificationParams& params) {
     if (!params.enable_simplification || !geometry) {
