@@ -1,5 +1,6 @@
 #include "osgb_conversion_utils.h"
 #include "tiny_gltf.h"
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -166,6 +167,78 @@ bool PadGlbTo8Bytes(std::string& glb) {
            IsValidGlb(glb);
 }
 
+bool IsStrictGlbContainer(std::string_view glb) noexcept {
+    constexpr std::uint32_t kJsonChunk = UINT32_C(0x4E4F534A);
+    if (glb.size() < 20 || glb.substr(0, 4) != "glTF") {
+        return false;
+    }
+    std::uint32_t version = 0;
+    std::uint32_t declared_length = 0;
+    if (!ReadUint32LE(glb, 4, version) ||
+        !ReadUint32LE(glb, 8, declared_length) ||
+        version != 2 || declared_length != glb.size()) {
+        return false;
+    }
+
+    std::size_t offset = 12;
+    bool first_chunk = true;
+    bool seen_bin_chunk = false;
+    while (offset < glb.size()) {
+        // A chunk range is [header, header + 8 + payload). Check the remaining
+        // header and payload separately so no attacker-controlled addition can
+        // wrap size_t before the comparison.
+        if (glb.size() - offset < 8) {
+            return false;
+        }
+        std::uint32_t chunk_length = 0;
+        std::uint32_t chunk_type = 0;
+        if (!ReadUint32LE(glb, offset, chunk_length) ||
+            !ReadUint32LE(glb, offset + 4, chunk_type) ||
+            chunk_length % 4 != 0 ||
+            (first_chunk && chunk_type != kJsonChunk) ||
+            (!first_chunk && chunk_type == kJsonChunk) ||
+            (chunk_type == UINT32_C(0x004E4942) && seen_bin_chunk)) {
+            return false;
+        }
+        offset += 8;
+        if (chunk_length > glb.size() - offset) {
+            return false;
+        }
+        if (first_chunk) {
+            if (chunk_length == 0) {
+                return false;
+            }
+            // Raw NUL is neither JSON text nor the U+0020 padding required by
+            // GLB. Some parsers treat it as an end marker, so reject it before
+            // parsing the explicit chunk range.
+            if (glb.substr(offset, chunk_length).find('\0') !=
+                std::string_view::npos) {
+                return false;
+            }
+            // Parse the complete padded chunk. A closing brace alone would
+            // accept malformed text such as "{x}". GLB padding is valid JSON
+            // whitespace, and glTF requires the root to be an object.
+            try {
+                const auto parsed = nlohmann::json::parse(
+                    glb.begin() + static_cast<std::ptrdiff_t>(offset),
+                    glb.begin() + static_cast<std::ptrdiff_t>(
+                        offset + chunk_length),
+                    nullptr, false);
+                if (parsed.is_discarded() || !parsed.is_object()) {
+                    return false;
+                }
+            } catch (...) {
+                return false;
+            }
+        }
+        seen_bin_chunk = seen_bin_chunk ||
+                         chunk_type == UINT32_C(0x004E4942);
+        offset += chunk_length;
+        first_chunk = false;
+    }
+    return !first_chunk && offset == glb.size();
+}
+
 } // namespace
 
 bool BuildB3dmFromGlb(std::string_view source_glb, std::string& b3dm) {
@@ -195,6 +268,73 @@ bool BuildB3dmFromGlb(std::string_view source_glb, std::string& b3dm) {
            WriteUint32LE(b3dm, 12, static_cast<std::uint32_t>(feature_json.size())) &&
            WriteUint32LE(b3dm, 16, 0) && WriteUint32LE(b3dm, 20, 0) &&
            WriteUint32LE(b3dm, 24, 0);
+}
+
+bool WrapGlbAsB3dm(std::string_view glb, std::string& output) noexcept {
+    try {
+        if (!BuildB3dmFromGlb(glb, output) || !IsValidB3dm(output)) {
+            output.clear();
+            return false;
+        }
+        return true;
+    } catch (...) {
+        // Candidate construction is an optimization boundary. A failed
+        // allocation or string operation must preserve the baseline path.
+        output.clear();
+        return false;
+    }
+}
+
+bool IsValidB3dm(std::string_view buffer) noexcept {
+    constexpr std::size_t kHeaderLength = 28;
+    if (buffer.size() < kHeaderLength ||
+        buffer.substr(0, 4) != "b3dm") {
+        return false;
+    }
+
+    std::uint32_t version = 0;
+    std::uint32_t declared_length = 0;
+    if (!ReadUint32LE(buffer, 4, version) ||
+        !ReadUint32LE(buffer, 8, declared_length) ||
+        version != 1 || declared_length != buffer.size()) {
+        return false;
+    }
+
+    std::uint32_t table_lengths[4] = {};
+    for (std::size_t index = 0; index < 4; ++index) {
+        if (!ReadUint32LE(buffer, 12 + index * 4, table_lengths[index])) {
+            return false;
+        }
+    }
+
+    std::size_t glb_offset = kHeaderLength;
+    for (const std::uint32_t table_length : table_lengths) {
+        // Table ranges are advanced with checked subtraction rather than
+        // computing glb_offset + table_length directly.
+        if (table_length > buffer.size() - glb_offset) {
+            return false;
+        }
+        glb_offset += table_length;
+    }
+    if (glb_offset % 8 != 0 || glb_offset == buffer.size()) {
+        return false;
+    }
+
+    return IsStrictGlbContainer(buffer.substr(glb_offset));
+}
+
+B3dmCandidateChoice ChooseB3dmCandidate(
+    std::string_view baseline,
+    std::string_view optimized) noexcept {
+    // Baseline is validated first because no optimized result can safely hide
+    // a corrupt fallback. Selection then compares full serialized containers.
+    if (!IsValidB3dm(baseline)) {
+        return B3dmCandidateChoice::InvalidBaseline;
+    }
+    if (!IsValidB3dm(optimized) || optimized.size() > baseline.size()) {
+        return B3dmCandidateChoice::Baseline;
+    }
+    return B3dmCandidateChoice::Optimized;
 }
 
 std::string PercentEncodeUriPathSegment(std::string_view segment) {

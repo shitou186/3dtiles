@@ -233,12 +233,32 @@ if(BUILD_MESH_PROCESSOR_TESTS)
         src
         ${TINYGLTF_INCLUDE_DIRS}
     )
+    target_link_libraries(test_osgb_conversion_utils PRIVATE
+        nlohmann_json::nlohmann_json
+    )
     if(MSVC)
         target_compile_options(test_osgb_conversion_utils PRIVATE /UNDEBUG)
     else()
         target_compile_options(test_osgb_conversion_utils PRIVATE -UNDEBUG)
     endif()
     add_test(NAME osgb_conversion_utils_regression COMMAND test_osgb_conversion_utils)
+
+    # This target only inspects tinygltf objects; it must not define the
+    # TINYGLTF_IMPLEMENTATION parser/serializer implementation.
+    add_executable(test_gltf_validation
+        tests/test_gltf_validation.cpp
+        src/gltf_validation.cpp
+    )
+    target_include_directories(test_gltf_validation PRIVATE
+        src
+        ${TINYGLTF_INCLUDE_DIRS}
+    )
+    if(MSVC)
+        target_compile_options(test_gltf_validation PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_gltf_validation PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME gltf_validation_regression COMMAND test_gltf_validation)
 endif()
 
 

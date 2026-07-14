@@ -67,6 +67,25 @@ bool IsValidGlb(std::string_view buffer) noexcept;
 // the GLB's final chunk and reflected in both GLB length fields.
 bool BuildB3dmFromGlb(std::string_view glb, std::string& b3dm);
 
+enum class B3dmCandidateChoice {
+    InvalidBaseline,
+    Baseline,
+    Optimized
+};
+
+// Build and validate a complete B3DM. Allocation failures become a clean
+// candidate failure at this noexcept boundary.
+bool WrapGlbAsB3dm(std::string_view glb, std::string& output) noexcept;
+
+// Validate the complete B3DM and embedded-GLB byte layout without parsing JSON.
+bool IsValidB3dm(std::string_view buffer) noexcept;
+
+// Compare complete containers, including tables and padding. Baseline validity
+// is mandatory; optimized wins only when valid and no larger.
+B3dmCandidateChoice ChooseB3dmCandidate(
+    std::string_view baseline,
+    std::string_view optimized) noexcept;
+
 // Encode one URI path segment byte-for-byte while leaving the disk name intact.
 std::string PercentEncodeUriPathSegment(std::string_view segment);
 

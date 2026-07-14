@@ -6,8 +6,39 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 
 namespace {
+
+void append_le32(std::string& buffer, std::uint32_t value) {
+    const std::size_t offset = buffer.size();
+    buffer.resize(offset + 4, '\0');
+    assert(osgb_utils::WriteUint32LE(buffer, offset, value));
+}
+
+std::string make_minimal_valid_glb() {
+    // GLB chunks follow a 12-byte header. JSON must be first and its payload
+    // is padded with JSON whitespace to a four-byte boundary.
+    std::string glb;
+    append_le32(glb, UINT32_C(0x46546C67));
+    append_le32(glb, 2);
+    append_le32(glb, 24);
+    append_le32(glb, 4);
+    append_le32(glb, UINT32_C(0x4E4F534A));
+    glb.append("{}  ");
+    assert(glb.size() == 24);
+    return glb;
+}
+
+std::size_t embedded_glb_offset(std::string_view b3dm) {
+    std::uint32_t feature_json = 0, feature_binary = 0;
+    std::uint32_t batch_json = 0, batch_binary = 0;
+    assert(osgb_utils::ReadUint32LE(b3dm, 12, feature_json));
+    assert(osgb_utils::ReadUint32LE(b3dm, 16, feature_binary));
+    assert(osgb_utils::ReadUint32LE(b3dm, 20, batch_json));
+    assert(osgb_utils::ReadUint32LE(b3dm, 24, batch_binary));
+    return 28 + feature_json + feature_binary + batch_json + batch_binary;
+}
 
 void root_coordinate_failure_is_fatal() {
     const auto status = osgb_utils::StatusFromCoordinateVisitor(true);
@@ -77,6 +108,158 @@ void validates_glb_magic_and_declared_length() {
     glb[0] = 'g';
     assert(osgb_utils::WriteUint32LE(glb, 8, 16));
     assert(!osgb_utils::IsValidGlb(glb));
+}
+
+void validates_b3dm_structure_and_selects_complete_candidates() {
+    const std::string glb = make_minimal_valid_glb();
+    std::string b3dm;
+    assert(osgb_utils::WrapGlbAsB3dm(glb, b3dm));
+    assert(osgb_utils::IsValidB3dm(b3dm));
+    assert(osgb_utils::ChooseB3dmCandidate(b3dm, b3dm) ==
+           osgb_utils::B3dmCandidateChoice::Optimized);
+
+    // Compare complete B3DM containers, including table and alignment bytes.
+    std::string larger_glb = glb;
+    append_le32(larger_glb, 4);
+    append_le32(larger_glb, UINT32_C(0x54534554));
+    larger_glb.append(4, '\0');
+    assert(osgb_utils::WriteUint32LE(
+        larger_glb, 8, static_cast<std::uint32_t>(larger_glb.size())));
+    std::string valid_larger;
+    assert(osgb_utils::WrapGlbAsB3dm(larger_glb, valid_larger));
+    assert(osgb_utils::IsValidB3dm(valid_larger));
+    assert(valid_larger.size() > b3dm.size());
+    assert(osgb_utils::ChooseB3dmCandidate(b3dm, valid_larger) ==
+           osgb_utils::B3dmCandidateChoice::Baseline);
+
+    std::string invalid_baseline = b3dm;
+    invalid_baseline[0] = 'x';
+    assert(osgb_utils::ChooseB3dmCandidate(invalid_baseline, b3dm) ==
+           osgb_utils::B3dmCandidateChoice::InvalidBaseline);
+    std::string invalid_optimized = b3dm;
+    invalid_optimized[0] = 'x';
+    assert(osgb_utils::ChooseB3dmCandidate(b3dm, invalid_optimized) ==
+           osgb_utils::B3dmCandidateChoice::Baseline);
+}
+
+void rejects_corrupt_b3dm_and_embedded_glb_ranges() {
+    std::string valid;
+    assert(osgb_utils::WrapGlbAsB3dm(make_minimal_valid_glb(), valid));
+    const std::size_t glb_offset = embedded_glb_offset(valid);
+    auto reject = [](std::string corrupt) {
+        assert(!osgb_utils::IsValidB3dm(corrupt));
+    };
+
+    std::string corrupt = valid;
+    corrupt[0] = 'x';
+    reject(corrupt);
+    corrupt = valid;
+    assert(osgb_utils::WriteUint32LE(corrupt, 4, 2));
+    reject(corrupt);
+    corrupt = valid;
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, 8, static_cast<std::uint32_t>(valid.size() - 1)));
+    reject(corrupt);
+
+    // Table lengths define the embedded GLB offset. Each must be checked
+    // against remaining bytes before advancing so hostile lengths cannot wrap.
+    corrupt = valid;
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, 12, std::numeric_limits<std::uint32_t>::max()));
+    reject(corrupt);
+    corrupt = valid;
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, 16, static_cast<std::uint32_t>(valid.size())));
+    reject(corrupt);
+
+    corrupt = valid;
+    corrupt[glb_offset] = 'x';
+    reject(corrupt);
+    corrupt = valid;
+    assert(osgb_utils::WriteUint32LE(corrupt, glb_offset + 8, 20));
+    reject(corrupt);
+    corrupt = valid;
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, glb_offset + 16, UINT32_C(0x004E4942)));
+    reject(corrupt);
+    corrupt = valid;
+    assert(osgb_utils::WriteUint32LE(corrupt, glb_offset + 12, 2));
+    reject(corrupt);
+    corrupt = valid;
+    // JSON chunk alignment bytes are JSON spaces, never zero padding.
+    corrupt[glb_offset + 23] = '\0';
+    reject(corrupt);
+    corrupt = valid;
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, glb_offset + 12,
+        std::numeric_limits<std::uint32_t>::max()));
+    reject(corrupt);
+
+    // Keep total lengths self-consistent while placing a BIN payload beyond
+    // the GLB end. Only complete chunk-range validation can reject this.
+    corrupt = valid;
+    corrupt.append(8, '\0');
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, 8, static_cast<std::uint32_t>(corrupt.size())));
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, glb_offset + 8,
+        static_cast<std::uint32_t>(corrupt.size() - glb_offset)));
+    assert(osgb_utils::WriteUint32LE(corrupt, valid.size(), 4));
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, valid.size() + 4, UINT32_C(0x004E4942)));
+    reject(corrupt);
+
+    // Unknown chunks are legal only when their complete byte ranges remain
+    // inside the embedded GLB.
+    corrupt = valid;
+    corrupt.append(8, '\0');
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, 8, static_cast<std::uint32_t>(corrupt.size())));
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, glb_offset + 8,
+        static_cast<std::uint32_t>(corrupt.size() - glb_offset)));
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, valid.size(), std::numeric_limits<std::uint32_t>::max()));
+    assert(osgb_utils::WriteUint32LE(
+        corrupt, valid.size() + 4, UINT32_C(0x54534554)));
+    reject(corrupt);
+}
+
+void rejects_malformed_json_and_duplicate_core_chunks() {
+    std::string valid;
+    assert(osgb_utils::WrapGlbAsB3dm(make_minimal_valid_glb(), valid));
+    const std::size_t glb_offset = embedded_glb_offset(valid);
+    // A closing brace is insufficient: the complete chunk must parse.
+    std::string corrupt = valid;
+    corrupt.replace(glb_offset + 20, 4, "{x} ");
+    assert(!osgb_utils::IsValidB3dm(corrupt));
+
+    auto append_chunk = [](std::string& glb, std::uint32_t type,
+                           std::string_view payload) {
+        assert(payload.size() % 4 == 0);
+        append_le32(glb, static_cast<std::uint32_t>(payload.size()));
+        append_le32(glb, type);
+        glb.append(payload);
+        assert(osgb_utils::WriteUint32LE(
+            glb, 8, static_cast<std::uint32_t>(glb.size())));
+    };
+
+    std::string duplicate_json = make_minimal_valid_glb();
+    append_chunk(duplicate_json, UINT32_C(0x4E4F534A), "{}  ");
+    std::string duplicate_json_b3dm;
+    assert(osgb_utils::BuildB3dmFromGlb(
+        duplicate_json, duplicate_json_b3dm));
+    assert(!osgb_utils::IsValidB3dm(duplicate_json_b3dm));
+
+    std::string duplicate_bin = make_minimal_valid_glb();
+    append_chunk(duplicate_bin, UINT32_C(0x004E4942),
+                 std::string_view("\0\0\0\0", 4));
+    append_chunk(duplicate_bin, UINT32_C(0x004E4942),
+                 std::string_view("\0\0\0\0", 4));
+    std::string duplicate_bin_b3dm;
+    assert(osgb_utils::BuildB3dmFromGlb(
+        duplicate_bin, duplicate_bin_b3dm));
+    assert(!osgb_utils::IsValidB3dm(duplicate_bin_b3dm));
 }
 
 std::string make_unaligned_but_valid_glb() {
@@ -215,6 +398,9 @@ int main() {
     creates_deterministic_local_b3dm_names();
     writes_little_endian_u32_without_alignment_assumptions();
     validates_glb_magic_and_declared_length();
+    validates_b3dm_structure_and_selects_complete_candidates();
+    rejects_corrupt_b3dm_and_embedded_glb_ranges();
+    rejects_malformed_json_and_duplicate_core_chunks();
     b3dm_wrapper_pads_inside_the_final_glb_chunk();
     b3dm_wrapper_does_not_overpad_the_final_bin_chunk();
     percent_encodes_b3dm_uri_path_segments_without_changing_names();
