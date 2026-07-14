@@ -42,6 +42,7 @@ CoordinateTransformer::~CoordinateTransformer() = default;
 CoordinateTransformer::CoordinateTransformer(CoordinateTransformer&& other) noexcept
     : source_cs_(std::move(other.source_cs_))
     , mode_(other.mode_)
+    , initialization_valid_(other.initialization_valid_)
     , geo_origin_lon_(other.geo_origin_lon_)
     , geo_origin_lat_(other.geo_origin_lat_)
     , geo_origin_height_(other.geo_origin_height_)
@@ -56,6 +57,7 @@ CoordinateTransformer& CoordinateTransformer::operator=(CoordinateTransformer&& 
     if (this != &other) {
         source_cs_ = std::move(other.source_cs_);
         mode_ = other.mode_;
+        initialization_valid_ = other.initialization_valid_;
         geo_origin_lon_ = other.geo_origin_lon_;
         geo_origin_lat_ = other.geo_origin_lat_;
         geo_origin_height_ = other.geo_origin_height_;
@@ -69,6 +71,7 @@ CoordinateTransformer& CoordinateTransformer::operator=(CoordinateTransformer&& 
 }
 
 void CoordinateTransformer::InitializeWithGeoRef(const GeoReference& geo_ref) {
+    initialization_valid_ = true;
     // 根据坐标系类型初始化
     if (source_cs_.Type() == CoordinateType::ENU) {
         // ENU类型：使用内置地理参考
@@ -98,15 +101,24 @@ void CoordinateTransformer::InitializeWithGeoRef(const GeoReference& geo_ref) {
             auto [origin_x, origin_y, origin_z] = source_cs_.GetSourceOrigin();
             glm::dvec3 origin{origin_x, origin_y, origin_z};
 
-            if (ogr_transform_) {
-                ogr_transform_->Transform(1, &origin.x, &origin.y, &origin.z);
+            if (!TransformSourceToWGS84(origin)) {
+                // Never reinterpret a failed projected source origin as
+                // longitude/latitude. Keep matrices finite for diagnostics,
+                // and make every Try API report the initialization failure.
+                initialization_valid_ = false;
+                fprintf(stderr,
+                        "[CoordinateTransformer] Failed to transform source origin to WGS84\n");
+                origin = glm::dvec3(0.0);
             }
 
             geo_origin_lon_ = origin.x;
             geo_origin_lat_ = origin.y;
             geo_origin_height_ = origin.z;
 
-            geo_origin_height_ = ApplyGeoidCorrection(geo_origin_lat_, geo_origin_lon_, geo_origin_height_);
+            if (initialization_valid_) {
+                geo_origin_height_ = ApplyGeoidCorrection(
+                    geo_origin_lat_, geo_origin_lon_, geo_origin_height_);
+            }
         }
 
         fprintf(stderr, "[CoordinateTransformer] OGR transform result: lon=%.10f lat=%.10f h=%.3f\n",
@@ -163,6 +175,14 @@ void CoordinateTransformer::CreateOGRTransform() {
     }
 }
 
+bool CoordinateTransformer::TransformSourceToWGS84(glm::dvec3& point) const {
+    if (!ogr_transform_) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(ogr_transform_mutex_);
+    return ogr_transform_->Transform(1, &point.x, &point.y, &point.z);
+}
+
 bool CoordinateTransformer::ShouldApplyGeoidCorrection() const {
     // 1. Geoid配置必须启用
     if (!geoid_config_.enabled) return false;
@@ -204,15 +224,33 @@ double CoordinateTransformer::ApplyGeoidCorrection(double lat, double lon, doubl
 }
 
 glm::dvec3 CoordinateTransformer::ToWGS84(const glm::dvec3& point) const {
-    if (!HasGeoReference()) {
-        fprintf(stderr, "[CoordinateTransformer] Warning: ToWGS84 called without geo reference\n");
+    glm::dvec3 result;
+    if (!TryToWGS84(point, result)) {
         return point;
     }
+    return result;
+}
 
-    glm::dvec3 result = point;
+bool CoordinateTransformer::TryToWGS84(const glm::dvec3& point, glm::dvec3& result) const {
+    if (!HasGeoReference()) {
+        fprintf(stderr, "[CoordinateTransformer] Warning: ToWGS84 called without geo reference\n");
+        return false;
+    }
+    if (!initialization_valid_) {
+        fprintf(stderr, "[CoordinateTransformer] Coordinate transformer initialization failed\n");
+        return false;
+    }
 
-    // 应用轴方向转换
-    result = axis_transform_ * glm::dvec4(result, 1.0);
+    // LocalENU is already expressed in the geographic origins east/north/up
+    // metre frame. Place it in ECEF, then perform the inverse ellipsoid
+    // conversion; passing these metre values through the source CRS transform
+    // would reinterpret them as degrees for EPSG:4326.
+    if (source_cs_.IsLocalENU()) {
+        const glm::dvec3 ecef = enu_to_ecef_ * glm::dvec4(point, 1.0);
+        return EcefToCartographic(ecef, result);
+    }
+
+    result = axis_transform_ * glm::dvec4(point, 1.0);
 
     // 根据坐标系类型处理
     if (source_cs_.Type() == CoordinateType::ENU) {
@@ -227,22 +265,35 @@ glm::dvec3 CoordinateTransformer::ToWGS84(const glm::dvec3& point) const {
         glm::dvec3 ecef = enu_to_ecef_ * glm::dvec4(result, 1.0);
         // ECEF → WGS84 (简化处理，实际应使用迭代算法)
         // 这里返回地理原点作为近似
-        return {geo_origin_lon_, geo_origin_lat_, geo_origin_height_ + result.z};
-    } else if (source_cs_.NeedsOGRTransform() && ogr_transform_) {
-        // EPSG/WKT: 使用OGR转换
-        // 先减去原点偏移
-        auto [origin_x, origin_y, origin_z] = source_cs_.GetSourceOrigin();
-        result.x += origin_x;
-        result.y += origin_y;
-        result.z += origin_z;
+        result = {geo_origin_lon_, geo_origin_lat_, geo_origin_height_ + result.z};
+        return true;
+    } else if (source_cs_.NeedsOGRTransform()) {
+        if (!ogr_transform_) {
+            fprintf(stderr, "[CoordinateTransformer] Source CRS transform is unavailable\n");
+            return false;
+        }
+        // ToWGS84 的接口契约始终是“返回经纬高”，不能因为 OSGB 的顶点
+        // 已经是局部偏移就直接返回投影米值。RelativeToOrigin 只改变输入
+        // 的解码方式：先还原源 CRS 绝对坐标，再统一交给 OGR 转到 WGS84。
+        if (source_cs_.IsRelativeToOrigin()) {
+            auto [origin_x, origin_y, origin_z] = source_cs_.GetSourceOrigin();
+            result.x += origin_x;
+            result.y += origin_y;
+            result.z += origin_z;
+        }
 
-        ogr_transform_->Transform(1, &result.x, &result.y, &result.z);
+        if (!TransformSourceToWGS84(result)) {
+            // The Try API propagates this failure to the tile builder so raw
+            // projected coordinates are never serialized as local ENU values.
+            fprintf(stderr, "[CoordinateTransformer] Failed to transform source point to WGS84\n");
+            return false;
+        }
     } else {
         // LocalCartesian: 使用地理原点
         result = {geo_origin_lon_, geo_origin_lat_, geo_origin_height_ + result.z};
     }
 
-    return result;
+    return true;
 }
 
 glm::dvec3 CoordinateTransformer::ToECEF(const glm::dvec3& point) const {
@@ -252,6 +303,12 @@ glm::dvec3 CoordinateTransformer::ToECEF(const glm::dvec3& point) const {
     }
 
     glm::dvec3 result = point;
+
+    // LocalENU 顶点已经位于由 SRSOrigin 定义的局部切平面中。直接使用
+    // 根 ENU→ECEF 矩阵即可，不能先把局部米值当成经纬度交给 OGR。
+    if (source_cs_.IsLocalENU()) {
+        return enu_to_ecef_ * glm::dvec4(result, 1.0);
+    }
 
     // 应用轴方向转换
     result = axis_transform_ * glm::dvec4(result, 1.0);
@@ -273,12 +330,32 @@ glm::dvec3 CoordinateTransformer::ToECEF(const glm::dvec3& point) const {
 }
 
 glm::dvec3 CoordinateTransformer::ToLocalENU(const glm::dvec3& point) const {
-    if (!HasGeoReference()) {
-        fprintf(stderr, "[CoordinateTransformer] Warning: ToLocalENU called without geo reference\n");
+    glm::dvec3 result;
+    if (!TryToLocalENU(point, result)) {
         return point;
     }
+    return result;
+}
 
-    glm::dvec3 result = point;
+bool CoordinateTransformer::TryToLocalENU(const glm::dvec3& point, glm::dvec3& result) const {
+    if (!HasGeoReference()) {
+        fprintf(stderr, "[CoordinateTransformer] Warning: ToLocalENU called without geo reference\n");
+        return false;
+    }
+    if (!initialization_valid_) {
+        fprintf(stderr, "[CoordinateTransformer] Coordinate transformer initialization failed\n");
+        return false;
+    }
+
+    result = point;
+
+    // OSGB 的地理 SRS（例如 EPSG:4326）通常描述的是 SRSOrigin 的地理
+    // 定位，而文件中的顶点仍是局部米制坐标。TAOYUAN-V2.1 的实际顶点
+    // 约为 (84.8, 23.3, 108.8)，已与正常转换器输出逐值核对。这里必须
+    // 保持局部值，全球定位只由 tileset 根 transform 执行一次。
+    if (source_cs_.IsLocalENU()) {
+        return true;
+    }
 
     // 根据坐标系类型处理
     if (source_cs_.Type() == CoordinateType::ENU) {
@@ -294,30 +371,39 @@ glm::dvec3 CoordinateTransformer::ToLocalENU(const glm::dvec3& point) const {
         glm::dvec3 ecef = enu_to_ecef_ * glm::dvec4(result, 1.0);
         // 3. ECEF → 局部ENU（使用地理原点的ECEF→ENU矩阵）
         glm::dvec4 enu = ecef_to_enu_ * glm::dvec4(ecef, 1.0);
-        return {enu.x, enu.y, enu.z};
-    } else if (source_cs_.NeedsOGRTransform() && ogr_transform_) {
-        // EPSG/WKT类型：Point是投影坐标
-        // 1. 加上源坐标原点偏移
-        auto [origin_x, origin_y, origin_z] = source_cs_.GetSourceOrigin();
-        result.x += origin_x;
-        result.y += origin_y;
-        result.z += origin_z;
+        result = {enu.x, enu.y, enu.z};
+        return true;
+    } else if (source_cs_.NeedsOGRTransform()) {
+        if (!ogr_transform_) {
+            fprintf(stderr, "[CoordinateTransformer] Source CRS transform is unavailable\n");
+            return false;
+        }
+        if (source_cs_.IsRelativeToOrigin()) {
+            // Restore the source CRS coordinate first. Converting that absolute
+            // point back into the origin's ENU frame keeps values local while
+            // preserving projection scale and meridian-convergence effects.
+            auto [origin_x, origin_y, origin_z] = source_cs_.GetSourceOrigin();
+            result.x += origin_x;
+            result.y += origin_y;
+            result.z += origin_z;
+        }
 
-        // 2. 投影坐标 → WGS84地理坐标
-        ogr_transform_->Transform(1, &result.x, &result.y, &result.z);
+        // Absolute 表示 Point 已经包含完整源 CRS 坐标，不能再叠加
+        // SRSOrigin。它仍需经过标准的源 CRS→WGS84→ECEF→局部 ENU
+        // 流程，最终返回值才能与根节点局部 boundingVolume 语义一致。
+        if (!TransformSourceToWGS84(result)) {
+            fprintf(stderr, "[CoordinateTransformer] Failed to transform source point to WGS84\n");
+            return false;
+        }
 
-        // 3. 应用Geoid高度校正
         result.z = ApplyGeoidCorrection(result.y, result.x, result.z);
-
-        // 4. WGS84 → ECEF
         glm::dvec3 ecef = CartographicToEcef(result.x, result.y, result.z);
-
-        // 5. ECEF → 局部ENU
         glm::dvec4 enu = ecef_to_enu_ * glm::dvec4(ecef, 1.0);
-        return {enu.x, enu.y, enu.z};
+        result = {enu.x, enu.y, enu.z};
+        return true;
     } else {
         // LocalCartesian类型：无地理参考，直接返回
-        return result;
+        return true;
     }
 }
 
@@ -397,13 +483,59 @@ glm::dvec3 CoordinateTransformer::CartographicToEcef(double lon_deg, double lat_
     return {x, y, z};
 }
 
+bool CoordinateTransformer::EcefToCartographic(
+    const glm::dvec3& ecef, glm::dvec3& result) {
+    if (!std::isfinite(ecef.x) || !std::isfinite(ecef.y) ||
+        !std::isfinite(ecef.z)) {
+        return false;
+    }
+
+    const double semi_minor = WGS84_A * (1.0 - WGS84_F);
+    const double second_eccentricity_sq =
+        (WGS84_A * WGS84_A - semi_minor * semi_minor) /
+        (semi_minor * semi_minor);
+    const double horizontal = std::hypot(ecef.x, ecef.y);
+    double longitude = std::atan2(ecef.y, ecef.x);
+    double latitude = 0.0;
+    double height = 0.0;
+
+    if (horizontal < 1e-9) {
+        if (std::abs(ecef.z) < 1e-9) {
+            return false;
+        }
+        latitude = std::copysign(std::acos(-1.0) / 2.0, ecef.z);
+        height = std::abs(ecef.z) - semi_minor;
+    } else {
+        // Bowrings closed-form latitude is stable and sub-millimetre accurate
+        // for points near the WGS84 surface, which is the LocalENU use case.
+        const double theta = std::atan2(
+            ecef.z * WGS84_A, horizontal * semi_minor);
+        const double sin_theta = std::sin(theta);
+        const double cos_theta = std::cos(theta);
+        latitude = std::atan2(
+            ecef.z + second_eccentricity_sq * semi_minor *
+                sin_theta * sin_theta * sin_theta,
+            horizontal - WGS84_E2 * WGS84_A *
+                cos_theta * cos_theta * cos_theta);
+        const double sin_latitude = std::sin(latitude);
+        const double prime_vertical = WGS84_A / std::sqrt(
+            1.0 - WGS84_E2 * sin_latitude * sin_latitude);
+        height = horizontal / std::cos(latitude) - prime_vertical;
+    }
+
+    constexpr double RAD_TO_DEG = 180.0 / 3.14159265358979323846;
+    result = {longitude * RAD_TO_DEG, latitude * RAD_TO_DEG, height};
+    return std::isfinite(result.x) && std::isfinite(result.y) &&
+           std::isfinite(result.z);
+}
+
 glm::dmat4 CoordinateTransformer::GetAxisTransformMatrix(UpAxis from, UpAxis to) {
     if (from == to) {
         return glm::dmat4(1.0);
     }
 
-    // Z-Up → Y-Up: (x, y, z) → (x, -z, y)
-    // Y-Up → Z-Up: (x, y, z) → (x, z, -y)
+    // Z-Up → Y-Up: (x, y, z) → (x, z, -y)
+    // Y-Up → Z-Up: (x, y, z) → (x, -z, y)
     if (from == UpAxis::Z_UP && to == UpAxis::Y_UP) {
         // Z-Up → Y-Up
         // 新X = 原X
@@ -411,8 +543,8 @@ glm::dmat4 CoordinateTransformer::GetAxisTransformMatrix(UpAxis from, UpAxis to)
         // 新Z = -原Y
         return glm::dmat4(
             1,  0,  0, 0,
-            0,  0,  1, 0,
-            0, -1,  0, 0,
+            0,  0, -1, 0,
+            0,  1,  0, 0,
             0,  0,  0, 1
         );
     } else {
@@ -422,8 +554,8 @@ glm::dmat4 CoordinateTransformer::GetAxisTransformMatrix(UpAxis from, UpAxis to)
         // 新Z = 原Y
         return glm::dmat4(
             1,  0,  0, 0,
-            0,  0, -1, 0,
-            0,  1,  0, 0,
+            0,  0,  1, 0,
+            0, -1,  0, 0,
             0,  0,  0, 1
         );
     }

@@ -24,18 +24,26 @@ CoordinateSystem CoordinateSystem::ENU(double lon, double lat, double height,
 
 CoordinateSystem CoordinateSystem::EPSG(int code,
                                         double origin_x, double origin_y, double origin_z,
-                                        VerticalDatum vertical_datum) {
+                                        VerticalDatum vertical_datum,
+                                        CoordinateStorage storage) {
     CoordinateSystem cs;
     cs.type_ = CoordinateType::EPSG;
+    // 存储方式由了解数据格式的调用入口传入，而不是根据 EPSG 编码猜测。
+    // 同一个投影 CRS 既可能保存绝对坐标，也可能保存相对 SRSOrigin 的偏移。
+    cs.storage_ = storage;
     cs.params_ = EPSGParams{code, origin_x, origin_y, origin_z, vertical_datum};
     return cs;
 }
 
 CoordinateSystem CoordinateSystem::WKT(const std::string& wkt,
                                        double origin_x, double origin_y, double origin_z,
-                                       VerticalDatum vertical_datum) {
+                                       VerticalDatum vertical_datum,
+                                       CoordinateStorage storage) {
     CoordinateSystem cs;
     cs.type_ = CoordinateType::WKT;
+    // WKT 与 EPSG 使用完全相同的存储语义；WKT 内容只定义 CRS，不能说明
+    // 顶点是否已经减去了数据集原点。
+    cs.storage_ = storage;
     cs.params_ = WKTParams{wkt, origin_x, origin_y, origin_z, vertical_datum};
     return cs;
 }
@@ -160,6 +168,10 @@ Handedness CoordinateSystem::GetHandedness() const {
 
 std::string CoordinateSystem::ToString() const {
     std::ostringstream oss;
+    const char* storage_name =
+        storage_ == CoordinateStorage::Absolute ? "Absolute" :
+        storage_ == CoordinateStorage::RelativeToOrigin ? "RelativeToOrigin" :
+        "LocalENU";
     switch (type_) {
         case CoordinateType::Unknown:
             oss << "CoordinateSystem(Unknown)";
@@ -189,6 +201,7 @@ std::string CoordinateSystem::ToString() const {
                 << "), datum="
                 << (p.vertical_datum == VerticalDatum::Ellipsoidal ? "Ellipsoidal" :
                     p.vertical_datum == VerticalDatum::Orthometric ? "Orthometric" : "Unknown")
+                << ", storage=" << storage_name
                 << ")";
             break;
         }
@@ -199,6 +212,7 @@ std::string CoordinateSystem::ToString() const {
                 << "), datum="
                 << (p.vertical_datum == VerticalDatum::Ellipsoidal ? "Ellipsoidal" :
                     p.vertical_datum == VerticalDatum::Orthometric ? "Orthometric" : "Unknown")
+                << ", storage=" << storage_name
                 << ")";
             break;
         }

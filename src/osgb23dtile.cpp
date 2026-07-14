@@ -30,6 +30,7 @@
 #include <nlohmann/json.hpp>
 #include "extern.h"
 #include "coordinate_transformer.h"
+#include "osgb_conversion_utils.h"
 
 using namespace std;
 
@@ -143,6 +144,7 @@ class InfoVisitor : public osg::NodeVisitor
 {
     std::string path;
 public:
+    bool coordinate_conversion_failed = false;
     InfoVisitor(std::string _path, bool loadAllType = false)
     :osg::NodeVisitor(TRAVERSE_ALL_CHILDREN)
     , path(_path), is_loadAllType(loadAllType), is_pagedlod(loadAllType)
@@ -193,8 +195,12 @@ public:
              * can occur when the tile is located far from the origin.
              */
             auto Correction = [&](glm::dvec3 Point) {
-                // 使用新的CoordinateTransformer进行坐标转换
-                return transformer->ToLocalENU(Point);
+                glm::dvec3 corrected;
+                if (!transformer->TryToLocalENU(Point, corrected)) {
+                    coordinate_conversion_failed = true;
+                    return Point;
+                }
+                return corrected;
             };
             vector<glm::dvec4> OriginalPoints(8);
             vector<glm::dvec4> CorrectedPoints(8);
@@ -208,6 +214,9 @@ public:
             OriginalPoints[7] = glm::dvec4(Max.x, Max.y, Max.z, 1);
             for (int i = 0; i < 8; i++)
                 CorrectedPoints[i] = glm::dvec4(Correction(OriginalPoints[i]), 1);
+            if (coordinate_conversion_failed) {
+                return;
+            }
 
             /**
              * 3. We use the least squares method to calculate the transformation matrix
@@ -396,8 +405,8 @@ int get_lvl_num(std::string file_name){
     return -1;
 }
 
-osg_tree get_all_tree(std::string& file_name) {
-    osg_tree root_tile;
+osgb_utils::OsgbBuildStatus get_all_tree(std::string& file_name, osg_tree& root_tile) {
+    root_tile = osg_tree{};
     vector<string> fileNames = { file_name };
 
     // Log OSG plugin information on first call
@@ -413,24 +422,39 @@ osg_tree get_all_tree(std::string& file_name) {
         if (!root) {
             std::string name = utf8_string(file_name.c_str());
             LOG_E("read node files [%s] fail!", name.c_str());
-            return root_tile;
+            return osgb_utils::OsgbBuildStatus::PrunedOrEmpty;
         }
         root_tile.file_name = file_name;
         root_tile.type = 1;
         root->accept(infoVisitor);
+        const auto visitor_status = osgb_utils::StatusFromCoordinateVisitor(
+            infoVisitor.coordinate_conversion_failed);
+        if (osgb_utils::ShouldAbortConversion(visitor_status)) {
+            LOG_E("Coordinate conversion failed while reading %s", file_name.c_str());
+            return visitor_status;
+        }
     }
 
     for (auto& i : infoVisitor.sub_node_names) {
-        osg_tree tree = get_all_tree(i);
-        if (!tree.file_name.empty()) {
-            // When the node type is Group, simply add its child nodes to the current node
-            if (tree.type == 0) {
-                for (auto& node : tree.sub_nodes)
-                    root_tile.sub_nodes.push_back(node);
-            }
-            else {
-                root_tile.sub_nodes.push_back(tree);
-            }
+        osg_tree tree;
+        const auto child_status = get_all_tree(i, tree);
+        const auto aggregate_status = osgb_utils::MergeRecursiveBuildStatus(
+            osgb_utils::OsgbBuildStatus::Success, child_status);
+        if (osgb_utils::ShouldAbortConversion(aggregate_status)) {
+            // A descendant coordinate failure is fatal for the whole tree. It
+            // must never be treated like an intentionally empty/pruned child.
+            return aggregate_status;
+        }
+        if (child_status == osgb_utils::OsgbBuildStatus::PrunedOrEmpty) {
+            continue;
+        }
+        // When the node type is Group, simply add its child nodes to the current node
+        if (tree.type == 0) {
+            for (auto& node : tree.sub_nodes)
+                root_tile.sub_nodes.push_back(node);
+        }
+        else {
+            root_tile.sub_nodes.push_back(tree);
         }
     }
 
@@ -446,7 +470,7 @@ osg_tree get_all_tree(std::string& file_name) {
         new_root_tile.sub_nodes.push_back(tile);
         root_tile = new_root_tile;
     }
-    return root_tile;
+    return osgb_utils::OsgbBuildStatus::Success;
 }
 
 struct MeshInfo
@@ -1091,6 +1115,12 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
     }
     InfoVisitor infoVisitor(parent_path, node_type == -1);
     root->accept(infoVisitor);
+    const auto visitor_status = osgb_utils::StatusFromCoordinateVisitor(
+        infoVisitor.coordinate_conversion_failed);
+    if (osgb_utils::ShouldAbortConversion(visitor_status)) {
+        LOG_E("Coordinate conversion failed while building GLB for %s", path.c_str());
+        return false;
+    }
     if (node_type == 2 || infoVisitor.geometry_array.empty()) {
         infoVisitor.geometry_array = infoVisitor.other_geometry_array;
         infoVisitor.texture_array = infoVisitor.other_texture_array;
@@ -1544,8 +1574,10 @@ osgb23dtile_path(const char* in_path, const char* out_path,
                     bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true)
 {
     std::string path = osg_string(in_path);
-    osg_tree root = get_all_tree(path);
-    if (root.file_name.empty())
+    osg_tree root;
+    const auto tree_status = get_all_tree(path, root);
+    if (tree_status != osgb_utils::OsgbBuildStatus::Success ||
+        root.file_name.empty())
     {
         LOG_E( "open file [%s] fail!", in_path);
         return NULL;

@@ -36,6 +36,21 @@ enum class VerticalDatum {
     Unknown             // 未知（根据坐标系推断）
 };
 
+// 顶点在源坐标系中的存储方式。
+//
+// 这个维度必须与 CoordinateType 分开：EPSG/WKT 只描述“坐标采用什么
+// 参考系和单位”，不能说明顶点值是否已经包含 SRSOrigin。把两者混用会
+// 导致相对坐标被重复地理定位，或者把绝对投影坐标直接当作局部坐标。
+enum class CoordinateStorage {
+    Absolute,           // 顶点是源 CRS 中的完整坐标，例如 (500120, 3000080, 62)
+    RelativeToOrigin,   // 顶点是相对 SRSOrigin 的源 CRS 偏移，例如投影米值 (120, 80, 12)
+
+    // SRSOrigin 只负责把数据集的局部原点定位到地球表面；顶点本身已经是
+    // 以米为单位的局部东、北、天坐标。此模式与 RelativeToOrigin 不同：
+    // 顶点不能和地理 SRSOrigin（度）相加，也不能再次按 EPSG/WKT 转换。
+    LocalENU
+};
+
 // 地理参考点
 // 用于将本地坐标系原点映射到地球表面
 struct GeoReference {
@@ -124,13 +139,15 @@ public:
     // 需要通过OGR转换得到地理参考
     static CoordinateSystem EPSG(int code,
                                  double origin_x, double origin_y, double origin_z,
-                                 VerticalDatum vertical_datum = VerticalDatum::Unknown);
+                                 VerticalDatum vertical_datum = VerticalDatum::Unknown,
+                                 CoordinateStorage storage = CoordinateStorage::Absolute);
 
     // 创建WKT坐标系
     // 需要通过OGR转换得到地理参考
     static CoordinateSystem WKT(const std::string& wkt,
                                 double origin_x, double origin_y, double origin_z,
-                                VerticalDatum vertical_datum = VerticalDatum::Unknown);
+                                VerticalDatum vertical_datum = VerticalDatum::Unknown,
+                                CoordinateStorage storage = CoordinateStorage::Absolute);
 
     // ----- 查询方法 -----
 
@@ -164,6 +181,17 @@ public:
     // 获取高程基准
     VerticalDatum GetVerticalDatum() const;
 
+    // 获取顶点存储方式。默认 Absolute 保持未迁移调用点的原有通用语义；
+    // 只有了解数据源约定的入口（例如 OSGB metadata.xml）才应显式选择
+    // RelativeToOrigin 或 LocalENU。
+    CoordinateStorage GetStorage() const { return storage_; }
+    bool IsRelativeToOrigin() const {
+        return storage_ == CoordinateStorage::RelativeToOrigin;
+    }
+    bool IsLocalENU() const {
+        return storage_ == CoordinateStorage::LocalENU;
+    }
+
     // 设置高程基准
     void SetVerticalDatum(VerticalDatum datum);
 
@@ -178,6 +206,7 @@ public:
 
 private:
     CoordinateType type_ = CoordinateType::Unknown;
+    CoordinateStorage storage_ = CoordinateStorage::Absolute;
     std::variant<std::monostate, LocalCartesianParams, ENUParams, EPSGParams, WKTParams> params_;
 };
 

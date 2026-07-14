@@ -4,6 +4,7 @@
 #include "GeoidHeight.h"
 #include <ogr_spatialref.h>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <glm/glm.hpp>
 
@@ -74,6 +75,7 @@ public:
 
     // 转换到WGS84地理坐标(经度, 纬度, 高度)
     glm::dvec3 ToWGS84(const glm::dvec3& point) const;
+    bool TryToWGS84(const glm::dvec3& point, glm::dvec3& result) const;
 
     // 转换到ECEF地心地固坐标
     glm::dvec3 ToECEF(const glm::dvec3& point) const;
@@ -81,6 +83,7 @@ public:
     // 转换到ENU局部坐标(东, 北, 天)
     // 这是3D Tiles使用的坐标系统
     glm::dvec3 ToLocalENU(const glm::dvec3& point) const;
+    bool TryToLocalENU(const glm::dvec3& point, glm::dvec3& result) const;
 
     // 批量转换
     void TransformToWGS84(std::vector<glm::dvec3>& points) const;
@@ -143,6 +146,13 @@ private:
     // 创建OGR坐标转换器
     void CreateOGRTransform();
 
+    // Rayon processes top-level OSGB tiles concurrently while they share this
+    // transformer. Serialize only the OGR call, not the whole tile conversion.
+    bool TransformSourceToWGS84(glm::dvec3& point) const;
+
+    // Convert an ECEF point back to WGS84 longitude, latitude and height.
+    static bool EcefToCartographic(const glm::dvec3& ecef, glm::dvec3& result);
+
     // 应用Geoid高度校正
     // 将正高转换为椭球高
     double ApplyGeoidCorrection(double lat, double lon, double height) const;
@@ -152,6 +162,7 @@ private:
 
     CoordinateSystem source_cs_;            // 源坐标系
     TransformMode mode_ = TransformMode::None;  // 转换模式
+    bool initialization_valid_ = true;       // 地理原点与转换矩阵是否可安全使用
 
     // 地理原点(WGS84)
     double geo_origin_lon_ = 0.0;           // 经度(度)
@@ -172,6 +183,7 @@ private:
         }
     };
     std::unique_ptr<OGRCoordinateTransformation, OGRCTDeleter> ogr_transform_;
+    mutable std::mutex ogr_transform_mutex_;
 
     // Geoid配置
     GeoidConfig geoid_config_;

@@ -20,6 +20,18 @@ static const double pi = std::acos(-1);
 // 使用 shared_ptr 避免静态析构顺序问题
 static std::shared_ptr<coords::CoordinateTransformer> g_transformer = nullptr;
 
+static const char* CoordinateStorageName(coords::CoordinateStorage storage) {
+    switch (storage) {
+        case coords::CoordinateStorage::Absolute:
+            return "Absolute";
+        case coords::CoordinateStorage::RelativeToOrigin:
+            return "RelativeToOrigin";
+        case coords::CoordinateStorage::LocalENU:
+            return "LocalENU";
+    }
+    return "Unknown";
+}
+
 // 获取全局坐标转换器
 coords::CoordinateTransformer* GetGlobalTransformer() {
     return g_transformer.get();
@@ -33,9 +45,6 @@ epsg_convert(int insrs, double* val, char* gdal_data, char *proj_lib) {
     fprintf(stderr, "[SRS] EPSG:%d -> EPSG:4326 (axis=traditional)\n", insrs);
     fprintf(stderr, "[Origin ENU] x=%.6f y=%.6f z=%.3f\n", val[0], val[1], val[2]);
 
-    // 创建EPSG坐标系
-    auto cs = coords::CoordinateSystem::EPSG(insrs, val[0], val[1], val[2]);
-
     // 创建地理参考点（需要从原点转换得到）
     // 先创建一个临时的转换器来获取地理原点
     OGRSpatialReference inRs, outRs;
@@ -45,6 +54,22 @@ epsg_convert(int insrs, double* val, char* gdal_data, char *proj_lib) {
         return false;
     }
     inRs.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+
+    // 这里是 OSGB metadata.xml 进入通用坐标层的边界，因此只有这里
+    // 掌握该数据格式的存储约定。对于地理 CRS，SRSOrigin 是经纬高定位
+    // 原点，但 OSGB 顶点仍是局部米值，必须保持为 LocalENU；例如
+    // TAOYUAN-V2.1 的顶点约为 (84.8, 23.3, 108.8)，正常输出也保持这些
+    // 数值。投影 CRS 的顶点则是相对投影原点的偏移，需要先恢复绝对投影
+    // 坐标再转换到真正 ENU。这个判断只属于 OSGB，不改变通用 EPSG 默认值。
+    const coords::CoordinateStorage storage = inRs.IsGeographic() == 1
+        ? coords::CoordinateStorage::LocalENU
+        : coords::CoordinateStorage::RelativeToOrigin;
+    auto cs = coords::CoordinateSystem::EPSG(
+        insrs,
+        val[0], val[1], val[2],
+        coords::VerticalDatum::Unknown,
+        storage);
+    fprintf(stderr, "[SRS] coordinate storage=%s\n", CoordinateStorageName(storage));
 
     OGRErr outErr = outRs.importFromEPSG(4326);
     if (outErr != OGRERR_NONE) {
@@ -117,15 +142,34 @@ wkt_convert(char* wkt, double* val, char* path) {
     fprintf(stderr, "[SRS] WKT -> EPSG:4326 (axis=traditional)\n");
     fprintf(stderr, "[Origin ENU] x=%.6f y=%.6f z=%.3f\n", val[0], val[1], val[2]);
 
-    // 创建WKT坐标系
-    auto cs = coords::CoordinateSystem::WKT(std::string(wkt_orig), val[0], val[1], val[2]);
-
     // 创建临时OGR转换器来获取地理原点
     OGRSpatialReference inRs, outRs;
-    inRs.importFromWkt(&wkt);
-    outRs.importFromEPSG(4326);
+    OGRErr inErr = inRs.importFromWkt(wkt_orig);
+    if (inErr != OGRERR_NONE) {
+        LOG_E("importFromWkt failed, err_code=%d", inErr);
+        return false;
+    }
+
+    OGRErr outErr = outRs.importFromEPSG(4326);
+    if (outErr != OGRERR_NONE) {
+        LOG_E("importFromEPSG(4326) failed, err_code=%d", outErr);
+        return false;
+    }
     inRs.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
     outRs.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+
+    // 与 EPSG 入口一致：地理 WKT 只定义 SRSOrigin 的全球位置，OSGB
+    // 顶点仍是局部米值；投影 WKT 的顶点是相对投影原点的偏移。此判断
+    // 只落实 OSGB metadata 的存储约定，其他 WKT 调用仍默认 Absolute。
+    const coords::CoordinateStorage storage = inRs.IsGeographic() == 1
+        ? coords::CoordinateStorage::LocalENU
+        : coords::CoordinateStorage::RelativeToOrigin;
+    auto cs = coords::CoordinateSystem::WKT(
+        std::string(wkt_orig),
+        val[0], val[1], val[2],
+        coords::VerticalDatum::Unknown,
+        storage);
+    fprintf(stderr, "[SRS] coordinate storage=%s\n", CoordinateStorageName(storage));
 
     OGRCoordinateTransformation *poCT = OGRCreateCoordinateTransformation(&inRs, &outRs);
     if (!poCT) {
