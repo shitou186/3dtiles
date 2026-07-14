@@ -1,6 +1,8 @@
 #ifndef MESH_PROCESSOR_H
 #define MESH_PROCESSOR_H
 
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <osg/Geometry>
@@ -39,6 +41,28 @@ struct DracoCompressionParams {
     bool enable_compression = false;      // Whether to enable Draco compression
 };
 
+// Result of converting one supported OSG surface primitive to an explicit
+// GL_TRIANGLES index stream. The source PrimitiveSet is read-only and is never
+// rewritten; callers decide transactionally whether to replace it.
+enum class PrimitiveConversionStatus {
+    Unchanged,
+    Converted,
+    Unsupported,
+    Invalid,
+};
+
+struct NormalizedPrimitive {
+    std::vector<std::uint32_t> indices;
+    bool topology_changed = false;
+    std::size_t removed_degenerate_triangles = 0;
+};
+
+PrimitiveConversionStatus ExtractTriangleIndices(
+    const osg::PrimitiveSet* primitive_set,
+    std::size_t vertex_count,
+    NormalizedPrimitive& output);
+
+
 // Function to compress image data to KTX2 using Basis Universal
 bool IsValidKtx2Data(const std::vector<unsigned char>& data);
 
@@ -58,7 +82,7 @@ bool optimize_and_simplify_mesh(
     size_t& simplified_index_count,
     const SimplificationParams& params);
 
-// Simplify every GL_TRIANGLES primitive set transactionally. Unsupported or
+// Simplify every supported surface primitive transactionally. Unsupported or
 // invalid input returns false without partially mutating the geometry.
 bool simplify_mesh_geometry(osg::Geometry* geometry, const SimplificationParams& params);
 

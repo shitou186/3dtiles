@@ -12,6 +12,8 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 
 // Add Basis Universal includes for KTX2 compression
 #include <basisu/encoder/basisu_comp.h>
@@ -67,59 +69,256 @@ bool is_finite_vertex(const VertexData& vertex, const SimplificationParams& para
            (std::isfinite(vertex.u) && std::isfinite(vertex.v));
 }
 
-bool extract_triangle_indices(const osg::PrimitiveSet* primitive_set,
-                              size_t vertex_count,
-                              std::vector<unsigned int>& indices) {
-    indices.clear();
-    if (!primitive_set || primitive_set->getMode() != GL_TRIANGLES) {
-        return false;
-    }
+
+enum class SourceIndexCollectionStatus {
+    Collected,
+    Unsupported,
+    Invalid,
+};
+
+SourceIndexCollectionStatus collect_source_indices(
+    const osg::PrimitiveSet* primitive_set,
+    std::size_t vertex_count,
+    std::vector<std::uint32_t>& source_indices) {
+    source_indices.clear();
 
     switch (primitive_set->getType()) {
         case osg::PrimitiveSet::DrawElementsUBytePrimitiveType: {
-            const auto* elements = static_cast<const osg::DrawElementsUByte*>(primitive_set);
-            indices.assign(elements->begin(), elements->end());
+            const auto* elements =
+                static_cast<const osg::DrawElementsUByte*>(primitive_set);
+            source_indices.assign(elements->begin(), elements->end());
             break;
         }
         case osg::PrimitiveSet::DrawElementsUShortPrimitiveType: {
-            const auto* elements = static_cast<const osg::DrawElementsUShort*>(primitive_set);
-            indices.assign(elements->begin(), elements->end());
+            const auto* elements =
+                static_cast<const osg::DrawElementsUShort*>(primitive_set);
+            source_indices.assign(elements->begin(), elements->end());
             break;
         }
         case osg::PrimitiveSet::DrawElementsUIntPrimitiveType: {
-            const auto* elements = static_cast<const osg::DrawElementsUInt*>(primitive_set);
-            indices.assign(elements->begin(), elements->end());
+            const auto* elements =
+                static_cast<const osg::DrawElementsUInt*>(primitive_set);
+            source_indices.assign(elements->begin(), elements->end());
             break;
         }
         case osg::PrimitiveSet::DrawArraysPrimitiveType: {
             const auto* arrays = static_cast<const osg::DrawArrays*>(primitive_set);
-            const size_t first = arrays->getFirst();
-            const size_t count = arrays->getCount();
-            if (first > vertex_count || count > vertex_count - first) {
-                return false;
+            const GLint signed_first = arrays->getFirst();
+            const GLsizei signed_count = arrays->getCount();
+            if (signed_first < 0 || signed_count < 0) {
+                return SourceIndexCollectionStatus::Invalid;
             }
-            indices.resize(count);
-            for (size_t i = 0; i < count; ++i) {
-                indices[i] = static_cast<unsigned int>(first + i);
+
+            const std::size_t first = static_cast<std::size_t>(signed_first);
+            const std::size_t count = static_cast<std::size_t>(signed_count);
+            const std::size_t max_index =
+                std::numeric_limits<std::uint32_t>::max();
+
+            // DrawArrays stores a base vertex plus a count, while normalized
+            // output stores global uint32 indices. Check both additions before
+            // generating first + offset so neither size_t nor uint32 can wrap.
+            if (first > max_index) {
+                return SourceIndexCollectionStatus::Invalid;
+            }
+            const std::size_t remaining_index_capacity = max_index - first;
+            if ((count > 0 && count - 1 > remaining_index_capacity) ||
+                first > vertex_count ||
+                count > vertex_count - first) {
+                return SourceIndexCollectionStatus::Invalid;
+            }
+
+            source_indices.reserve(count);
+            for (std::size_t offset = 0; offset < count; ++offset) {
+                source_indices.push_back(
+                    static_cast<std::uint32_t>(first + offset));
             }
             break;
         }
         default:
-            return false;
+            return SourceIndexCollectionStatus::Unsupported;
     }
 
-    // meshoptimizer requires a triangle list.  Validate this before entering
-    // the library; otherwise its debug build aborts and release builds may read
-    // past the logical end of a triangle.
-    if (indices.size() < 3 || indices.size() % 3 != 0) {
-        return false;
+    if (source_indices.empty()) {
+        return SourceIndexCollectionStatus::Invalid;
     }
-    return std::all_of(indices.begin(), indices.end(), [vertex_count](unsigned int index) {
-        return index < vertex_count;
-    });
+
+    // Validate the complete source stream before topology expansion. This keeps
+    // invalid input from leaving a plausible but partial triangle list behind.
+    for (std::uint32_t index : source_indices) {
+        if (static_cast<std::size_t>(index) >= vertex_count) {
+            source_indices.clear();
+            return SourceIndexCollectionStatus::Invalid;
+        }
+    }
+    return SourceIndexCollectionStatus::Collected;
+}
+
+void emit_triangle(std::uint32_t a,
+                   std::uint32_t b,
+                   std::uint32_t c,
+                   NormalizedPrimitive& output) {
+    // Repeated indices define a zero-area topological triangle. Filtering here
+    // gives every supported source mode identical degeneracy behavior.
+    if (a == b || b == c || a == c) {
+        ++output.removed_degenerate_triangles;
+        output.topology_changed = true;
+        return;
+    }
+    output.indices.push_back(a);
+    output.indices.push_back(b);
+    output.indices.push_back(c);
+}
+
+void reset_normalized_primitive(NormalizedPrimitive& output) {
+    output.indices.clear();
+    output.topology_changed = false;
+    output.removed_degenerate_triangles = 0;
 }
 
 } // namespace
+
+PrimitiveConversionStatus ExtractTriangleIndices(
+    const osg::PrimitiveSet* primitive_set,
+    std::size_t vertex_count,
+    NormalizedPrimitive& output) {
+    reset_normalized_primitive(output);
+    if (!primitive_set || vertex_count == 0) {
+        return PrimitiveConversionStatus::Invalid;
+    }
+
+    const GLenum mode = primitive_set->getMode();
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP &&
+        mode != GL_TRIANGLE_FAN && mode != GL_QUADS &&
+        mode != GL_QUAD_STRIP) {
+        return PrimitiveConversionStatus::Unsupported;
+    }
+
+    try {
+        std::vector<std::uint32_t> source_indices;
+        const SourceIndexCollectionStatus collection_status =
+            collect_source_indices(primitive_set, vertex_count, source_indices);
+        if (collection_status == SourceIndexCollectionStatus::Unsupported) {
+            return PrimitiveConversionStatus::Unsupported;
+        }
+        if (collection_status == SourceIndexCollectionStatus::Invalid) {
+            return PrimitiveConversionStatus::Invalid;
+        }
+
+        const std::size_t source_count = source_indices.size();
+        std::size_t triangle_count = 0;
+        switch (mode) {
+            case GL_TRIANGLES:
+                if (source_count < 3 || source_count % 3 != 0) {
+                    return PrimitiveConversionStatus::Invalid;
+                }
+                triangle_count = source_count / 3;
+                break;
+            case GL_TRIANGLE_STRIP:
+            case GL_TRIANGLE_FAN:
+                if (source_count < 3) {
+                    return PrimitiveConversionStatus::Invalid;
+                }
+                triangle_count = source_count - 2;
+                break;
+            case GL_QUADS:
+                if (source_count < 4 || source_count % 4 != 0) {
+                    return PrimitiveConversionStatus::Invalid;
+                }
+                if (source_count / 4 >
+                    std::numeric_limits<std::size_t>::max() / 2) {
+                    return PrimitiveConversionStatus::Invalid;
+                }
+                triangle_count = (source_count / 4) * 2;
+                break;
+            case GL_QUAD_STRIP:
+                // Each additional pair extends the strip by exactly one quad.
+                // Odd counts cannot form a complete final pair and are invalid.
+                if (source_count < 4 || source_count % 2 != 0) {
+                    return PrimitiveConversionStatus::Invalid;
+                }
+                if (source_count / 2 - 1 >
+                    std::numeric_limits<std::size_t>::max() / 2) {
+                    return PrimitiveConversionStatus::Invalid;
+                }
+                triangle_count = (source_count / 2 - 1) * 2;
+                break;
+            default:
+                return PrimitiveConversionStatus::Unsupported;
+        }
+
+        // Reserve only after checking the triangle_count * 3 multiplication.
+        // This converts impossible output sizes into Invalid instead of allowing
+        // vector arithmetic or allocation-size calculations to wrap.
+        if (triangle_count > output.indices.max_size() / 3) {
+            return PrimitiveConversionStatus::Invalid;
+        }
+        output.indices.reserve(triangle_count * 3);
+        output.topology_changed = mode != GL_TRIANGLES;
+
+        switch (mode) {
+            case GL_TRIANGLES:
+                for (std::size_t i = 0; i < source_count; i += 3) {
+                    emit_triangle(source_indices[i], source_indices[i + 1],
+                                  source_indices[i + 2], output);
+                }
+                break;
+            case GL_TRIANGLE_STRIP:
+                for (std::size_t i = 0; i + 2 < source_count; ++i) {
+                    // OpenGL flips the effective front-face winding for every
+                    // odd strip triangle. Swap the first two vertices on odd
+                    // windows so all emitted GL_TRIANGLES keep the same face.
+                    if (i % 2 == 0) {
+                        emit_triangle(source_indices[i], source_indices[i + 1],
+                                      source_indices[i + 2], output);
+                    } else {
+                        emit_triangle(source_indices[i + 1], source_indices[i],
+                                      source_indices[i + 2], output);
+                    }
+                }
+                break;
+            case GL_TRIANGLE_FAN:
+                for (std::size_t i = 1; i + 1 < source_count; ++i) {
+                    emit_triangle(source_indices[0], source_indices[i],
+                                  source_indices[i + 1], output);
+                }
+                break;
+            case GL_QUADS:
+                for (std::size_t i = 0; i < source_count; i += 4) {
+                    emit_triangle(source_indices[i], source_indices[i + 1],
+                                  source_indices[i + 2], output);
+                    emit_triangle(source_indices[i], source_indices[i + 2],
+                                  source_indices[i + 3], output);
+                }
+                break;
+            case GL_QUAD_STRIP:
+                for (std::size_t i = 0; i + 3 < source_count; i += 2) {
+                    emit_triangle(source_indices[i], source_indices[i + 1],
+                                  source_indices[i + 2], output);
+                    emit_triangle(source_indices[i + 1], source_indices[i + 3],
+                                  source_indices[i + 2], output);
+                }
+                break;
+            default:
+                reset_normalized_primitive(output);
+                return PrimitiveConversionStatus::Unsupported;
+        }
+
+        if (output.indices.empty()) {
+            reset_normalized_primitive(output);
+            return PrimitiveConversionStatus::Invalid;
+        }
+        return output.topology_changed
+                   ? PrimitiveConversionStatus::Converted
+                   : PrimitiveConversionStatus::Unchanged;
+    } catch (const std::bad_alloc&) {
+        reset_normalized_primitive(output);
+        return PrimitiveConversionStatus::Invalid;
+    } catch (const std::length_error&) {
+        reset_normalized_primitive(output);
+        return PrimitiveConversionStatus::Invalid;
+    }
+}
+
 
 bool IsValidKtx2Data(const std::vector<unsigned char>& data) {
     static constexpr unsigned char kIdentifier[] = {
@@ -463,10 +662,15 @@ bool simplify_mesh_geometry(osg::Geometry* geometry, const SimplificationParams&
     for (unsigned int primitive_index = 0;
          primitive_index < geometry->getNumPrimitiveSets(); ++primitive_index) {
         osg::PrimitiveSet* primitive_set = geometry->getPrimitiveSet(primitive_index);
-        std::vector<unsigned int> indices;
-        if (!extract_triangle_indices(primitive_set, vertex_count, indices)) {
+        NormalizedPrimitive normalized;
+        const PrimitiveConversionStatus conversion_status =
+            ExtractTriangleIndices(primitive_set, vertex_count, normalized);
+        if (conversion_status == PrimitiveConversionStatus::Unsupported ||
+            conversion_status == PrimitiveConversionStatus::Invalid) {
             return false;
         }
+        std::vector<unsigned int> indices(
+            normalized.indices.begin(), normalized.indices.end());
 
         std::vector<VertexData> working_vertices = vertices;
         size_t working_vertex_count = vertex_count;
@@ -478,7 +682,7 @@ bool simplify_mesh_geometry(osg::Geometry* geometry, const SimplificationParams&
             return false;
         }
 
-        if (simplified_indices == indices) {
+        if (simplified_indices == indices && !normalized.topology_changed) {
             replacements.emplace_back(primitive_set);
             continue;
         }

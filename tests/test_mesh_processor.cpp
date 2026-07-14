@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstdint>
 #include <iostream>
 #include <iterator>
 #include <string>
@@ -15,6 +16,150 @@
 #include <vector>
 
 namespace {
+
+template <typename DrawElementsType>
+osg::ref_ptr<DrawElementsType> make_elements(
+    GLenum mode, std::initializer_list<std::uint32_t> indices) {
+    osg::ref_ptr<DrawElementsType> elements = new DrawElementsType(mode);
+    for (std::uint32_t index : indices) {
+        elements->push_back(static_cast<typename DrawElementsType::value_type>(index));
+    }
+    return elements;
+}
+
+void triangles_remain_unchanged_for_all_draw_elements_widths() {
+    const std::vector<std::uint32_t> expected = {0, 1, 2};
+
+    osg::ref_ptr<osg::DrawElementsUByte> bytes =
+        make_elements<osg::DrawElementsUByte>(GL_TRIANGLES, {0, 1, 2});
+    osg::ref_ptr<osg::DrawElementsUShort> shorts =
+        make_elements<osg::DrawElementsUShort>(GL_TRIANGLES, {0, 1, 2});
+    osg::ref_ptr<osg::DrawElementsUInt> ints =
+        make_elements<osg::DrawElementsUInt>(GL_TRIANGLES, {0, 1, 2});
+
+    for (const osg::PrimitiveSet* primitive :
+         {static_cast<const osg::PrimitiveSet*>(bytes.get()),
+          static_cast<const osg::PrimitiveSet*>(shorts.get()),
+          static_cast<const osg::PrimitiveSet*>(ints.get())}) {
+        NormalizedPrimitive result;
+        assert(ExtractTriangleIndices(primitive, 3, result) ==
+               PrimitiveConversionStatus::Unchanged);
+        assert(result.indices == expected);
+        assert(!result.topology_changed);
+        assert(result.removed_degenerate_triangles == 0);
+    }
+}
+
+void triangle_strip_preserves_front_face_winding() {
+    osg::ref_ptr<osg::DrawElementsUInt> strip =
+        make_elements<osg::DrawElementsUInt>(GL_TRIANGLE_STRIP, {0, 1, 2, 3});
+    const std::vector<unsigned int> original(strip->begin(), strip->end());
+
+    NormalizedPrimitive result;
+    assert(ExtractTriangleIndices(strip, 4, result) ==
+           PrimitiveConversionStatus::Converted);
+    assert((result.indices == std::vector<std::uint32_t>{0, 1, 2, 2, 1, 3}));
+    assert(result.topology_changed);
+    assert(std::vector<unsigned int>(strip->begin(), strip->end()) == original);
+}
+
+void triangle_fan_uses_the_first_vertex_as_center() {
+    osg::ref_ptr<osg::DrawElementsUInt> fan =
+        make_elements<osg::DrawElementsUInt>(GL_TRIANGLE_FAN, {0, 1, 2, 3});
+
+    NormalizedPrimitive result;
+    assert(ExtractTriangleIndices(fan, 4, result) ==
+           PrimitiveConversionStatus::Converted);
+    assert((result.indices == std::vector<std::uint32_t>{0, 1, 2, 0, 2, 3}));
+    assert(result.topology_changed);
+}
+
+void quads_are_split_on_a_stable_diagonal() {
+    osg::ref_ptr<osg::DrawElementsUShort> quads =
+        make_elements<osg::DrawElementsUShort>(GL_QUADS, {0, 1, 2, 3});
+
+    NormalizedPrimitive result;
+    assert(ExtractTriangleIndices(quads, 4, result) ==
+           PrimitiveConversionStatus::Converted);
+    assert((result.indices == std::vector<std::uint32_t>{0, 1, 2, 0, 2, 3}));
+}
+
+void quad_strip_preserves_quad_winding() {
+    osg::ref_ptr<osg::DrawElementsUByte> strip =
+        make_elements<osg::DrawElementsUByte>(GL_QUAD_STRIP, {0, 1, 2, 3});
+
+    NormalizedPrimitive result;
+    assert(ExtractTriangleIndices(strip, 4, result) ==
+           PrimitiveConversionStatus::Converted);
+    assert((result.indices == std::vector<std::uint32_t>{0, 1, 2, 1, 3, 2}));
+}
+
+void draw_arrays_uses_first_as_the_global_index_base() {
+    osg::ref_ptr<osg::DrawArrays> strip =
+        new osg::DrawArrays(GL_TRIANGLE_STRIP, 5, 4);
+
+    NormalizedPrimitive result;
+    assert(ExtractTriangleIndices(strip, 9, result) ==
+           PrimitiveConversionStatus::Converted);
+    assert((result.indices == std::vector<std::uint32_t>{5, 6, 7, 7, 6, 8}));
+}
+
+void degenerate_strip_triangles_are_counted_and_filtered() {
+    osg::ref_ptr<osg::DrawElementsUInt> strip =
+        make_elements<osg::DrawElementsUInt>(GL_TRIANGLE_STRIP, {0, 1, 2, 2, 2, 3});
+
+    NormalizedPrimitive result;
+    assert(ExtractTriangleIndices(strip, 4, result) ==
+           PrimitiveConversionStatus::Converted);
+    assert((result.indices == std::vector<std::uint32_t>{0, 1, 2}));
+    assert(result.removed_degenerate_triangles == 3);
+}
+
+void invalid_indices_clear_the_output() {
+    osg::ref_ptr<osg::DrawElementsUInt> triangles =
+        make_elements<osg::DrawElementsUInt>(GL_TRIANGLES, {0, 1, 4});
+    NormalizedPrimitive result;
+    result.indices = {99};
+    result.topology_changed = true;
+    result.removed_degenerate_triangles = 7;
+
+    assert(ExtractTriangleIndices(triangles, 4, result) ==
+           PrimitiveConversionStatus::Invalid);
+    assert(result.indices.empty());
+    assert(!result.topology_changed);
+    assert(result.removed_degenerate_triangles == 0);
+}
+
+void incomplete_groups_and_empty_triangle_results_are_invalid() {
+    osg::ref_ptr<osg::DrawElementsUInt> incomplete_quads =
+        make_elements<osg::DrawElementsUInt>(GL_QUADS, {0, 1, 2});
+    osg::ref_ptr<osg::DrawElementsUInt> incomplete_quad_strip =
+        make_elements<osg::DrawElementsUInt>(GL_QUAD_STRIP, {0, 1, 2, 3, 4});
+    osg::ref_ptr<osg::DrawElementsUInt> all_degenerate =
+        make_elements<osg::DrawElementsUInt>(GL_TRIANGLES, {1, 1, 2});
+
+    for (const osg::PrimitiveSet* primitive :
+         {static_cast<const osg::PrimitiveSet*>(incomplete_quads.get()),
+          static_cast<const osg::PrimitiveSet*>(incomplete_quad_strip.get()),
+          static_cast<const osg::PrimitiveSet*>(all_degenerate.get())}) {
+        NormalizedPrimitive result;
+        assert(ExtractTriangleIndices(primitive, 5, result) ==
+               PrimitiveConversionStatus::Invalid);
+        assert(result.indices.empty());
+    }
+}
+
+void unsupported_modes_do_not_mutate_the_source() {
+    osg::ref_ptr<osg::DrawElementsUInt> lines =
+        make_elements<osg::DrawElementsUInt>(GL_LINES, {0, 1, 2, 3});
+    const std::vector<unsigned int> original(lines->begin(), lines->end());
+    NormalizedPrimitive result;
+
+    assert(ExtractTriangleIndices(lines, 4, result) ==
+           PrimitiveConversionStatus::Unsupported);
+    assert(result.indices.empty());
+    assert(std::vector<unsigned int>(lines->begin(), lines->end()) == original);
+}
 
 std::vector<VertexData> make_vertices() {
     std::vector<VertexData> vertices(4);
@@ -331,6 +476,16 @@ void validates_ktx2_identifier_before_assigning_mime_type() {
 } // namespace
 
 int main() {
+    triangles_remain_unchanged_for_all_draw_elements_widths();
+    triangle_strip_preserves_front_face_winding();
+    triangle_fan_uses_the_first_vertex_as_center();
+    quads_are_split_on_a_stable_diagonal();
+    quad_strip_preserves_quad_winding();
+    draw_arrays_uses_first_as_the_global_index_base();
+    degenerate_strip_triangles_are_counted_and_filtered();
+    invalid_indices_clear_the_output();
+    incomplete_groups_and_empty_triangle_results_are_invalid();
+    unsupported_modes_do_not_mutate_the_source();
     rejects_non_triangle_index_count_without_mutating_input();
     invalid_texture_is_reported_instead_of_replaced_with_white_jpeg();
     padded_rgba_texture_falls_back_to_png_without_losing_alpha();
