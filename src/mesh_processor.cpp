@@ -859,12 +859,448 @@ bool simplify_mesh_geometry(osg::Geometry* geometry, const SimplificationParams&
     return true;
 }
 
-// Function to compress mesh geometry using Draco
-bool compress_mesh_geometry(osg::Geometry* geometry, const DracoCompressionParams& params,
-                           std::vector<unsigned char>& compressed_data, size_t& compressed_size,
-                           int* out_position_att_id, int* out_normal_att_id,
-                           int* out_texcoord_att_id, int* out_batchid_att_id,
-                           const std::vector<float>* batchIds) {
+namespace mesh_processor_detail {
+namespace {
+
+bool checked_multiply(
+    std::size_t lhs, std::size_t rhs, std::size_t& product) {
+    if (lhs != 0 &&
+        rhs > std::numeric_limits<std::size_t>::max() / lhs) {
+        return false;
+    }
+    product = lhs * rhs;
+    return true;
+}
+
+bool checked_add(
+    std::size_t lhs, std::size_t rhs, std::size_t& sum) {
+    if (rhs > std::numeric_limits<std::size_t>::max() - lhs) {
+        return false;
+    }
+    sum = lhs + rhs;
+    return true;
+}
+
+} // namespace
+
+DracoDecision ClassifyDracoCandidateSize(
+    std::size_t encoded_bytes,
+    std::size_t index_count,
+    std::size_t index_component_bytes,
+    std::size_t point_count,
+    std::size_t attribute_bytes_per_point,
+    std::size_t& raw_payload_bytes) {
+    raw_payload_bytes = 0;
+
+    // Keep both products and their sum checked. A wrapped raw size could turn a
+    // larger/corrupt encoded candidate into an apparent win, so overflow is an
+    // invalid candidate and must never reach the size comparison.
+    std::size_t index_bytes = 0;
+    std::size_t attribute_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (!checked_multiply(
+            index_count, index_component_bytes, index_bytes) ||
+        !checked_multiply(
+            point_count, attribute_bytes_per_point, attribute_bytes) ||
+        !checked_add(index_bytes, attribute_bytes, total_bytes)) {
+        return DracoDecision::Invalid;
+    }
+    raw_payload_bytes = total_bytes;
+
+    // Draco reported success but produced no bytes. Treating 0 < raw as
+    // Adopted would create an extension with an empty payload and make the
+    // compatibility wrapper report success for unusable output.
+    if (encoded_bytes == 0) {
+        return DracoDecision::EncodeFailed;
+    }
+    return encoded_bytes < raw_payload_bytes
+               ? DracoDecision::Adopted
+               : DracoDecision::NoSizeBenefit;
+}
+
+bool CanRepresentDracoCounts(
+    std::size_t point_count, std::size_t face_count) {
+    const std::size_t maximum_count =
+        std::numeric_limits<std::uint32_t>::max();
+    return point_count <= maximum_count && face_count <= maximum_count;
+}
+
+bool CanAppendDracoPoint(std::size_t current_point_count) {
+    // UINT32_MAX is the unmapped/invalid PointIndex sentinel. Checking before
+    // the narrowing cast guarantees every assigned local index remains in
+    // [0, UINT32_MAX - 1].
+    return current_point_count <
+           static_cast<std::size_t>(
+               std::numeric_limits<std::uint32_t>::max());
+}
+
+} // namespace mesh_processor_detail
+
+namespace {
+
+bool is_implicit_or_per_vertex_binding(const osg::Array* array) {
+    if (!array) {
+        return false;
+    }
+    // Older project paths attach arrays without spelling out BIND_PER_VERTEX.
+    // BIND_UNDEFINED is accepted only when the array length still proves a
+    // one-value-per-source-vertex layout; every other binding is incompatible
+    // with the single old->local remap shared by POSITION/NORMAL/TEXCOORD_0.
+    const osg::Array::Binding binding = array->getBinding();
+    return binding == osg::Array::BIND_UNDEFINED ||
+           binding == osg::Array::BIND_PER_VERTEX;
+}
+
+DracoPrimitiveResult compress_primitive_candidate_impl(
+    const osg::Geometry& geometry,
+    const std::vector<std::uint32_t>& global_triangle_indices,
+    const DracoCompressionParams& params,
+    const std::vector<float>* batch_ids,
+    int* out_batch_attribute_id) {
+    DracoPrimitiveResult result;
+    if (out_batch_attribute_id) {
+        *out_batch_attribute_id = -1;
+    }
+
+    const auto* positions =
+        dynamic_cast<const osg::Vec3Array*>(geometry.getVertexArray());
+    if (!positions) {
+        result.decision = DracoDecision::Unsupported;
+        return result;
+    }
+    if (positions->empty() || global_triangle_indices.size() < 3 ||
+        global_triangle_indices.size() % 3 != 0) {
+        return result;
+    }
+
+    const osg::Array* normal_source = geometry.getNormalArray();
+    const osg::Array* texcoord_source = geometry.getTexCoordArray(0);
+    const auto* normals = dynamic_cast<const osg::Vec3Array*>(normal_source);
+    const auto* texcoords = dynamic_cast<const osg::Vec2Array*>(texcoord_source);
+    const std::size_t source_vertex_count = positions->size();
+
+    // Optional attributes may be absent, but an attached attribute must use the
+    // same global per-vertex domain as POSITION. Silently dropping a malformed
+    // array would make the glTF accessor and Draco extension describe different
+    // attribute sets, so this primitive alone is rejected instead.
+    if ((normal_source &&
+         (!normals || normals->size() != source_vertex_count ||
+          !is_implicit_or_per_vertex_binding(normal_source))) ||
+        (texcoord_source &&
+         (!texcoords || texcoords->size() != source_vertex_count ||
+          !is_implicit_or_per_vertex_binding(texcoord_source))) ||
+        (batch_ids && batch_ids->size() != source_vertex_count)) {
+        return result;
+    }
+
+    try {
+        const std::uint32_t unmapped =
+            std::numeric_limits<std::uint32_t>::max();
+        std::vector<std::uint32_t> global_to_local(
+            source_vertex_count, unmapped);
+        result.local_triangle_indices.reserve(global_triangle_indices.size());
+        result.source_vertex_indices.reserve(
+            std::min(source_vertex_count, global_triangle_indices.size()));
+
+        // Build one stable first-use map for this primitive only. All copied
+        // attributes follow source_vertex_indices, and every face follows the
+        // matching local index stream. This is the boundary that prevents a
+        // second glTF primitive from reusing this primitive's vertex numbering.
+        for (std::size_t triangle = 0;
+             triangle < global_triangle_indices.size(); triangle += 3) {
+            const std::uint32_t a = global_triangle_indices[triangle];
+            const std::uint32_t b = global_triangle_indices[triangle + 1];
+            const std::uint32_t c = global_triangle_indices[triangle + 2];
+            if (a >= source_vertex_count || b >= source_vertex_count ||
+                c >= source_vertex_count || a == b || b == c || a == c) {
+                result.source_vertex_indices.clear();
+                result.local_triangle_indices.clear();
+                return result;
+            }
+
+            for (const std::uint32_t global_index : {a, b, c}) {
+                std::uint32_t& local_index = global_to_local[global_index];
+                if (local_index == unmapped) {
+                    // UINT32_MAX is both our unmapped marker and Draco's
+                    // invalid PointIndex. Check capacity before narrowing so
+                    // the sentinel can never become a real local index.
+                    if (!mesh_processor_detail::CanAppendDracoPoint(
+                            result.source_vertex_indices.size())) {
+                        result.source_vertex_indices.clear();
+                        result.local_triangle_indices.clear();
+                        return result;
+                    }
+                    local_index = static_cast<std::uint32_t>(
+                        result.source_vertex_indices.size());
+                    result.source_vertex_indices.push_back(global_index);
+                }
+                result.local_triangle_indices.push_back(local_index);
+            }
+        }
+
+        result.point_count = result.source_vertex_indices.size();
+        const std::size_t face_count =
+            result.local_triangle_indices.size() / 3;
+        if (result.point_count == 0 ||
+            !mesh_processor_detail::CanRepresentDracoCounts(
+                result.point_count, face_count)) {
+            result.source_vertex_indices.clear();
+            result.local_triangle_indices.clear();
+            return result;
+        }
+        // PointIndex, FaceIndex, and AttributeValueIndex are uint32_t in the
+        // linked Draco headers. The helper has proved these narrowing casts
+        // safe and also kept UINT32_MAX out of every actual index value.
+        const std::uint32_t draco_point_count =
+            static_cast<std::uint32_t>(result.point_count);
+        const std::uint32_t draco_face_count =
+            static_cast<std::uint32_t>(face_count);
+
+        osg::Vec3f minimum(
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max(),
+            std::numeric_limits<float>::max());
+        osg::Vec3f maximum(
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest(),
+            std::numeric_limits<float>::lowest());
+        for (const std::uint32_t source_index : result.source_vertex_indices) {
+            const osg::Vec3& position = positions->at(source_index);
+            if (!std::isfinite(position.x()) || !std::isfinite(position.y()) ||
+                !std::isfinite(position.z())) {
+                return result;
+            }
+            minimum.x() = std::min(minimum.x(), static_cast<float>(position.x()));
+            minimum.y() = std::min(minimum.y(), static_cast<float>(position.y()));
+            minimum.z() = std::min(minimum.z(), static_cast<float>(position.z()));
+            maximum.x() = std::max(maximum.x(), static_cast<float>(position.x()));
+            maximum.y() = std::max(maximum.y(), static_cast<float>(position.y()));
+            maximum.z() = std::max(maximum.z(), static_cast<float>(position.z()));
+
+            if (normals) {
+                const osg::Vec3& normal = normals->at(source_index);
+                if (!std::isfinite(normal.x()) || !std::isfinite(normal.y()) ||
+                    !std::isfinite(normal.z())) {
+                    return result;
+                }
+            }
+            if (texcoords) {
+                const osg::Vec2& texcoord = texcoords->at(source_index);
+                if (!std::isfinite(texcoord.x()) ||
+                    !std::isfinite(texcoord.y())) {
+                    return result;
+                }
+            }
+            if (batch_ids && !std::isfinite((*batch_ids)[source_index])) {
+                return result;
+            }
+        }
+        result.position_min = minimum;
+        result.position_max = maximum;
+
+        std::unique_ptr<draco::Mesh> mesh(new draco::Mesh());
+        mesh->set_num_points(draco_point_count);
+
+        draco::GeometryAttribute position_attribute;
+        position_attribute.Init(
+            draco::GeometryAttribute::POSITION, nullptr, 3, draco::DT_FLOAT32,
+            false, sizeof(float) * 3, 0);
+        result.position_attribute_id = mesh->AddAttribute(
+            position_attribute, true, draco_point_count);
+        if (result.position_attribute_id < 0) {
+            result.decision = DracoDecision::EncodeFailed;
+            return result;
+        }
+
+        for (std::size_t local_index = 0;
+             local_index < result.point_count; ++local_index) {
+            const osg::Vec3& source =
+                positions->at(result.source_vertex_indices[local_index]);
+            const float value[3] = {
+                static_cast<float>(source.x()),
+                static_cast<float>(source.y()),
+                static_cast<float>(source.z())};
+            mesh->attribute(result.position_attribute_id)->SetAttributeValue(
+                draco::AttributeValueIndex(
+                    static_cast<std::uint32_t>(local_index)),
+                value);
+        }
+
+        if (normals) {
+            draco::GeometryAttribute normal_attribute;
+            normal_attribute.Init(
+                draco::GeometryAttribute::NORMAL, nullptr, 3,
+                draco::DT_FLOAT32, false, sizeof(float) * 3, 0);
+            result.normal_attribute_id = mesh->AddAttribute(
+                normal_attribute, true, draco_point_count);
+            if (result.normal_attribute_id < 0) {
+                result.decision = DracoDecision::EncodeFailed;
+                return result;
+            }
+            for (std::size_t local_index = 0;
+                 local_index < result.point_count; ++local_index) {
+                const osg::Vec3& source =
+                    normals->at(result.source_vertex_indices[local_index]);
+                const float value[3] = {
+                    static_cast<float>(source.x()),
+                    static_cast<float>(source.y()),
+                    static_cast<float>(source.z())};
+                mesh->attribute(result.normal_attribute_id)->SetAttributeValue(
+                    draco::AttributeValueIndex(
+                        static_cast<std::uint32_t>(local_index)),
+                    value);
+            }
+        }
+
+        if (texcoords) {
+            draco::GeometryAttribute texcoord_attribute;
+            texcoord_attribute.Init(
+                draco::GeometryAttribute::TEX_COORD, nullptr, 2,
+                draco::DT_FLOAT32, false, sizeof(float) * 2, 0);
+            result.texcoord_attribute_id = mesh->AddAttribute(
+                texcoord_attribute, true, draco_point_count);
+            if (result.texcoord_attribute_id < 0) {
+                result.decision = DracoDecision::EncodeFailed;
+                return result;
+            }
+            for (std::size_t local_index = 0;
+                 local_index < result.point_count; ++local_index) {
+                const osg::Vec2& source =
+                    texcoords->at(result.source_vertex_indices[local_index]);
+                const float value[2] = {
+                    static_cast<float>(source.x()),
+                    static_cast<float>(source.y())};
+                mesh->attribute(result.texcoord_attribute_id)->SetAttributeValue(
+                    draco::AttributeValueIndex(
+                        static_cast<std::uint32_t>(local_index)),
+                    value);
+            }
+        }
+
+        if (batch_ids) {
+            draco::GeometryAttribute batch_attribute;
+            batch_attribute.Init(
+                draco::GeometryAttribute::GENERIC, nullptr, 1,
+                draco::DT_FLOAT32, false, sizeof(float), 0);
+            const int batch_attribute_id = mesh->AddAttribute(
+                batch_attribute, true, draco_point_count);
+            if (batch_attribute_id < 0) {
+                result.decision = DracoDecision::EncodeFailed;
+                return result;
+            }
+            if (out_batch_attribute_id) {
+                *out_batch_attribute_id = batch_attribute_id;
+            }
+            for (std::size_t local_index = 0;
+                 local_index < result.point_count; ++local_index) {
+                const float value =
+                    (*batch_ids)[result.source_vertex_indices[local_index]];
+                mesh->attribute(batch_attribute_id)->SetAttributeValue(
+                    draco::AttributeValueIndex(
+                        static_cast<std::uint32_t>(local_index)),
+                    &value);
+            }
+        }
+
+        mesh->SetNumFaces(draco_face_count);
+        for (std::size_t face_index = 0;
+             face_index < draco_face_count; ++face_index) {
+            const std::size_t triangle = face_index * 3;
+            draco::Mesh::Face face;
+            face[0] = result.local_triangle_indices[triangle];
+            face[1] = result.local_triangle_indices[triangle + 1];
+            face[2] = result.local_triangle_indices[triangle + 2];
+            mesh->SetFace(
+                draco::FaceIndex(
+                    static_cast<std::uint32_t>(face_index)),
+                face);
+        }
+
+        draco::Encoder encoder;
+        encoder.SetSpeedOptions(5, 5);
+        encoder.SetAttributeQuantization(
+            draco::GeometryAttribute::POSITION,
+            params.position_quantization_bits);
+        if (normals) {
+            encoder.SetAttributeQuantization(
+                draco::GeometryAttribute::NORMAL,
+                params.normal_quantization_bits);
+        }
+        if (texcoords) {
+            encoder.SetAttributeQuantization(
+                draco::GeometryAttribute::TEX_COORD,
+                params.tex_coord_quantization_bits);
+        }
+        if (batch_ids) {
+            encoder.SetAttributeQuantization(
+                draco::GeometryAttribute::GENERIC,
+                params.generic_quantization_bits);
+        }
+
+        draco::EncoderBuffer buffer;
+        const draco::Status status = encoder.EncodeMeshToBuffer(*mesh, &buffer);
+        if (!status.ok()) {
+            result.decision = DracoDecision::EncodeFailed;
+            return result;
+        }
+
+        // Compare against the local, not whole-Geometry, raw representation.
+        // glTF permits U8/U16/U32 triangle indices, so the smallest component
+        // able to address this primitive's local points is used. Task 7 owns
+        // the final extension/JSON/alignment decision and may still reject an
+        // apparently beneficial Draco candidate at complete-B3DM granularity.
+        const std::size_t index_component_bytes =
+            result.point_count <= 256 ? 1 :
+            (result.point_count <= 65536 ? 2 : 4);
+        const std::size_t attribute_bytes_per_point =
+            sizeof(float) * (3 + (normals ? 3 : 0) +
+                             (texcoords ? 2 : 0) +
+                             (batch_ids ? 1 : 0));
+        result.decision = mesh_processor_detail::ClassifyDracoCandidateSize(
+            buffer.size(),
+            result.local_triangle_indices.size(),
+            index_component_bytes,
+            result.point_count,
+            attribute_bytes_per_point,
+            result.raw_payload_bytes);
+        if (result.decision == DracoDecision::Invalid ||
+            result.decision == DracoDecision::EncodeFailed) {
+            return result;
+        }
+
+        result.data.resize(buffer.size());
+        std::memcpy(result.data.data(), buffer.data(), buffer.size());
+        return result;
+    } catch (const std::bad_alloc&) {
+        return result;
+    } catch (const std::length_error&) {
+        return result;
+    }
+}
+
+} // namespace
+
+DracoPrimitiveResult CompressPrimitiveCandidate(
+    const osg::Geometry& geometry,
+    const std::vector<std::uint32_t>& global_triangle_indices,
+    const DracoCompressionParams& params) {
+    // The candidate API intentionally ignores enable_compression: callers
+    // decide whether to request a candidate. This keeps the result pure and
+    // independently testable; flag interpretation remains at wrapper/writer.
+    return compress_primitive_candidate_impl(
+        geometry, global_triangle_indices, params, nullptr, nullptr);
+}
+
+// Compatibility wrapper for existing FBX/SHP and pre-Task-6 OSGB callers.
+bool compress_mesh_geometry(osg::Geometry* geometry,
+                           const DracoCompressionParams& params,
+                           std::vector<unsigned char>& compressed_data,
+                           size_t& compressed_size,
+                           int* out_position_att_id,
+                           int* out_normal_att_id,
+                           int* out_texcoord_att_id,
+                           int* out_batchid_att_id,
+                           const std::vector<float>* batch_ids) {
     compressed_data.clear();
     compressed_size = 0;
     if (out_position_att_id) *out_position_att_id = -1;
@@ -872,161 +1308,60 @@ bool compress_mesh_geometry(osg::Geometry* geometry, const DracoCompressionParam
     if (out_texcoord_att_id) *out_texcoord_att_id = -1;
     if (out_batchid_att_id) *out_batchid_att_id = -1;
 
-    // One Draco payload describes exactly one glTF primitive. Until the writer
-    // encodes primitive sets independently, any multi-primitive geometry must
-    // use the uncompressed path instead of reusing primitive zero's stream.
-    if (!params.enable_compression || !geometry || geometry->getNumPrimitiveSets() != 1) {
+    if (!params.enable_compression || !geometry ||
+        geometry->getNumPrimitiveSets() != 1) {
+        return false;
+    }
+    const auto* positions =
+        dynamic_cast<const osg::Vec3Array*>(geometry->getVertexArray());
+    if (!positions || positions->empty()) {
         return false;
     }
 
-    // Get vertex array
-    osg::Vec3Array* vertexArray = dynamic_cast<osg::Vec3Array*>(geometry->getVertexArray());
-    if (!vertexArray || vertexArray->empty()) {
+    // Legacy callers provide an OSG primitive instead of Task 2's final index
+    // vector. Normalize that one surface primitive first, then encode without
+    // mutating the source Geometry. Multi-primitive callers fail locally rather
+    // than sharing one payload across multiple glTF primitives.
+    NormalizedPrimitive normalized;
+    const PrimitiveConversionStatus normalization = ExtractTriangleIndices(
+        geometry->getPrimitiveSet(0), positions->size(), normalized);
+    if (normalization == PrimitiveConversionStatus::Unsupported ||
+        normalization == PrimitiveConversionStatus::Invalid) {
         return false;
     }
 
-    // Create Draco mesh
-    std::unique_ptr<draco::Mesh> dracoMesh(new draco::Mesh());
-
-    // Set up vertices
-    const size_t vertexCount = vertexArray->size();
-    // The glTF writer exposes any attached normal/UV array. A Draco stream that
-    // silently omits a mismatched array would leave a no-bufferView accessor
-    // which is not backed by the extension. Fall back to uncompressed output.
-    osg::Array* normalSource = geometry->getNormalArray();
-    osg::Array* texcoordSource = geometry->getTexCoordArray(0);
-    const auto* checkedNormals = dynamic_cast<const osg::Vec3Array*>(normalSource);
-    const auto* checkedTexcoords = dynamic_cast<const osg::Vec2Array*>(texcoordSource);
-    if ((normalSource && (!checkedNormals || checkedNormals->size() != vertexCount)) ||
-        (texcoordSource && (!checkedTexcoords || checkedTexcoords->size() != vertexCount))) {
+    int batch_attribute_id = -1;
+    DracoPrimitiveResult candidate;
+    if (batch_ids) {
+        // The public OSGB candidate has no batch semantic. This private path
+        // preserves the existing FBX/SHP generic attribute while retaining the
+        // identical local remap and per-primitive failure boundary.
+        candidate = compress_primitive_candidate_impl(
+            *geometry, normalized.indices, params, batch_ids,
+            &batch_attribute_id);
+    } else {
+        candidate = CompressPrimitiveCandidate(
+            *geometry, normalized.indices, params);
+    }
+    if ((candidate.decision != DracoDecision::Adopted &&
+         candidate.decision != DracoDecision::NoSizeBenefit) ||
+        candidate.data.empty()) {
         return false;
     }
 
-    osg::PrimitiveSet* primitiveSet = geometry->getPrimitiveSet(0);
-    if (!primitiveSet || primitiveSet->getMode() != GL_TRIANGLES) {
-        return false;
+    compressed_data = std::move(candidate.data);
+    compressed_size = compressed_data.size();
+    if (out_position_att_id) {
+        *out_position_att_id = candidate.position_attribute_id;
     }
-    // DrawArrays may expose only a (first,count) subrange while this encoder
-    // currently writes the entire vertex stream. Reject it until the writer and
-    // encoder share a subrange-remapping implementation.
-    if (primitiveSet->getType() == osg::PrimitiveSet::DrawArraysPrimitiveType) {
-        return false;
+    if (out_normal_att_id) {
+        *out_normal_att_id = candidate.normal_attribute_id;
     }
-    const size_t numIndices = primitiveSet->getNumIndices();
-    if (numIndices < 3 || numIndices % 3 != 0) {
-        return false;
+    if (out_texcoord_att_id) {
+        *out_texcoord_att_id = candidate.texcoord_attribute_id;
     }
-    for (size_t index = 0; index < numIndices; ++index) {
-        if (primitiveSet->index(index) >= vertexCount) {
-            return false;
-        }
+    if (out_batchid_att_id) {
+        *out_batchid_att_id = batch_attribute_id;
     }
-    dracoMesh->set_num_points(vertexCount);
-
-    // Add position attribute
-    draco::GeometryAttribute posAttr;
-    posAttr.Init(draco::GeometryAttribute::POSITION, nullptr, 3, draco::DT_FLOAT32, false, sizeof(float) * 3, 0);
-    int posAttId = dracoMesh->AddAttribute(posAttr, true, vertexCount);
-    if (out_position_att_id) *out_position_att_id = posAttId;
-
-    // Copy vertex positions
-    for (size_t i = 0; i < vertexCount; ++i) {
-        const osg::Vec3& vertex = vertexArray->at(i);
-        const float pos[3] = { static_cast<float>(vertex.x()), static_cast<float>(vertex.y()), static_cast<float>(vertex.z()) };
-        dracoMesh->attribute(posAttId)->SetAttributeValue(draco::AttributeValueIndex(i), &pos[0]);
-    }
-
-    // Handle normals if present
-    osg::Vec3Array* normalArray = dynamic_cast<osg::Vec3Array*>(geometry->getNormalArray());
-    if (normalArray && normalArray->size() == vertexCount) {
-        draco::GeometryAttribute normalAttr;
-        normalAttr.Init(draco::GeometryAttribute::NORMAL, nullptr, 3, draco::DT_FLOAT32, false, sizeof(float) * 3, 0);
-        int normalAttId = dracoMesh->AddAttribute(normalAttr, true, vertexCount);
-        if (out_normal_att_id) *out_normal_att_id = normalAttId;
-
-        // Copy normals
-        for (size_t i = 0; i < vertexCount; ++i) {
-            const osg::Vec3& normal = normalArray->at(i);
-            const float norm[3] = { static_cast<float>(normal.x()), static_cast<float>(normal.y()), static_cast<float>(normal.z()) };
-            dracoMesh->attribute(normalAttId)->SetAttributeValue(draco::AttributeValueIndex(i), &norm[0]);
-        }
-    }
-
-    // Handle texture coordinates if present
-    osg::Vec2Array* texCoordArray = dynamic_cast<osg::Vec2Array*>(geometry->getTexCoordArray(0));
-    if (texCoordArray && texCoordArray->size() == vertexCount) {
-        draco::GeometryAttribute uvAttr;
-        uvAttr.Init(draco::GeometryAttribute::TEX_COORD, nullptr, 2, draco::DT_FLOAT32, false, sizeof(float) * 2, 0);
-        int uvAttId = dracoMesh->AddAttribute(uvAttr, true, vertexCount);
-        if (out_texcoord_att_id) *out_texcoord_att_id = uvAttId;
-
-        for (size_t i = 0; i < vertexCount; ++i) {
-            const osg::Vec2& uv = texCoordArray->at(i);
-            const float tex[2] = { static_cast<float>(uv.x()), static_cast<float>(uv.y()) };
-            dracoMesh->attribute(uvAttId)->SetAttributeValue(draco::AttributeValueIndex(i), &tex[0]);
-        }
-    }
-
-    // Handle Batch IDs if present
-    if (batchIds && batchIds->size() == vertexCount) {
-        draco::GeometryAttribute batchIdAttr;
-        batchIdAttr.Init(draco::GeometryAttribute::GENERIC, nullptr, 1, draco::DT_FLOAT32, false, sizeof(float), 0);
-        int batchIdAttId = dracoMesh->AddAttribute(batchIdAttr, true, vertexCount);
-        if (out_batchid_att_id) *out_batchid_att_id = batchIdAttId;
-
-        for (size_t i = 0; i < vertexCount; ++i) {
-            float val = (*batchIds)[i];
-            dracoMesh->attribute(batchIdAttId)->SetAttributeValue(draco::AttributeValueIndex(i), &val);
-        }
-    }
-
-    // Handle primitive sets (indices)
-    {
-            // Create faces for the mesh
-            std::vector<uint32_t> indices(numIndices);
-            for (unsigned int i = 0; i < numIndices; ++i) {
-                indices[i] = primitiveSet->index(i);
-            }
-
-            // Convert triangle list to faces
-            const size_t faceCount = numIndices / 3;
-            dracoMesh->SetNumFaces(faceCount);
-
-            for (size_t i = 0; i < faceCount; ++i) {
-                draco::Mesh::Face face;
-                face[0] = indices[i * 3];
-                face[1] = indices[i * 3 + 1];
-                face[2] = indices[i * 3 + 2];
-                dracoMesh->SetFace(draco::FaceIndex(i), face);
-            }
-    }
-
-    // Encode the mesh
-    draco::Encoder encoder;
-
-    // Set encoding options
-    encoder.SetSpeedOptions(5, 5); // Default speed options
-    encoder.SetAttributeQuantization(draco::GeometryAttribute::POSITION, params.position_quantization_bits);
-
-    if (normalArray) {
-        encoder.SetAttributeQuantization(draco::GeometryAttribute::NORMAL, params.normal_quantization_bits);
-    }
-    if (texCoordArray) {
-        encoder.SetAttributeQuantization(draco::GeometryAttribute::TEX_COORD, params.tex_coord_quantization_bits);
-    }
-
-    // Encode the mesh
-    draco::EncoderBuffer buffer;
-    draco::Status status = encoder.EncodeMeshToBuffer(*dracoMesh, &buffer);
-
-    if (!status.ok()) {
-        return false;
-    }
-
-    // Copy compressed data
-    compressed_size = buffer.size();
-    compressed_data.resize(compressed_size);
-    std::memcpy(compressed_data.data(), buffer.data(), compressed_size);
-
     return true;
 }

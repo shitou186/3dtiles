@@ -615,6 +615,162 @@ void draco_rejects_multiple_primitive_sets_instead_of_reusing_first_stream() {
     assert(encoded_size == 0);
 }
 
+void draco_candidates_remap_vertices_in_stable_first_use_order_independently() {
+    osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+    osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+    osg::ref_ptr<osg::Vec3Array> normals = new osg::Vec3Array();
+    osg::ref_ptr<osg::Vec2Array> texcoords = new osg::Vec2Array();
+    for (int i = 0; i < 6; ++i) {
+        vertices->push_back({static_cast<float>(i), static_cast<float>(i % 2), 0.0f});
+        normals->push_back({0.0f, 0.0f, 1.0f});
+        texcoords->push_back({static_cast<float>(i) / 5.0f, 0.0f});
+    }
+    geometry->setVertexArray(vertices);
+    geometry->setNormalArray(normals, osg::Array::BIND_PER_VERTEX);
+    geometry->setTexCoordArray(0, texcoords, osg::Array::BIND_PER_VERTEX);
+
+    DracoCompressionParams params;
+    const DracoPrimitiveResult first =
+        CompressPrimitiveCandidate(*geometry, {2, 0, 1}, params);
+    const DracoPrimitiveResult second =
+        CompressPrimitiveCandidate(*geometry, {5, 3, 4}, params);
+
+    assert(first.decision == DracoDecision::NoSizeBenefit);
+    assert(second.decision == DracoDecision::NoSizeBenefit);
+    assert(first.point_count == 3 && second.point_count == 3);
+    assert((first.source_vertex_indices == std::vector<std::uint32_t>{2, 0, 1}));
+    assert((second.source_vertex_indices == std::vector<std::uint32_t>{5, 3, 4}));
+    assert((first.local_triangle_indices == std::vector<std::uint32_t>{0, 1, 2}));
+    assert((second.local_triangle_indices == std::vector<std::uint32_t>{0, 1, 2}));
+    assert(!first.data.empty() && !second.data.empty());
+    assert(first.data.data() != second.data.data());
+    assert(first.source_vertex_indices.data() != second.source_vertex_indices.data());
+    assert(first.local_triangle_indices.data() != second.local_triangle_indices.data());
+    assert(first.data != second.data);
+    assert(first.position_attribute_id >= 0 && second.position_attribute_id >= 0);
+    assert(first.normal_attribute_id >= 0 && second.normal_attribute_id >= 0);
+    assert(first.texcoord_attribute_id >= 0 && second.texcoord_attribute_id >= 0);
+    assert(first.position_min == osg::Vec3f(0.0f, 0.0f, 0.0f));
+    assert(first.position_max == osg::Vec3f(2.0f, 1.0f, 0.0f));
+    assert(second.position_min == osg::Vec3f(3.0f, 0.0f, 0.0f));
+    assert(second.position_max == osg::Vec3f(5.0f, 1.0f, 0.0f));
+    assert(DracoCompressionParams{}.position_quantization_bits == 14);
+    assert(DracoCompressionParams{}.normal_quantization_bits == 10);
+    assert(DracoCompressionParams{}.tex_coord_quantization_bits == 12);
+}
+
+void draco_candidate_rejects_invalid_degenerate_and_mismatched_inputs() {
+    osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+    osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+    vertices->push_back({0.0f, 0.0f, 0.0f});
+    vertices->push_back({1.0f, 0.0f, 0.0f});
+    vertices->push_back({0.0f, 1.0f, 0.0f});
+    geometry->setVertexArray(vertices);
+
+    DracoCompressionParams params;
+    params.enable_compression = true;
+    assert(CompressPrimitiveCandidate(*geometry, {0, 1, 3}, params).decision ==
+           DracoDecision::Invalid);
+    assert(CompressPrimitiveCandidate(*geometry, {0, 0, 1}, params).decision ==
+           DracoDecision::Invalid);
+    assert(CompressPrimitiveCandidate(*geometry, {0, 1}, params).decision ==
+           DracoDecision::Invalid);
+
+    osg::ref_ptr<osg::Vec3Array> short_normals = new osg::Vec3Array();
+    short_normals->push_back({0.0f, 0.0f, 1.0f});
+    geometry->setNormalArray(short_normals);
+    assert(CompressPrimitiveCandidate(*geometry, {0, 1, 2}, params).decision ==
+           DracoDecision::Invalid);
+
+    geometry->setNormalArray(nullptr);
+    osg::ref_ptr<osg::Vec2Array> short_texcoords = new osg::Vec2Array();
+    short_texcoords->push_back({0.0f, 0.0f});
+    geometry->setTexCoordArray(0, short_texcoords);
+    assert(CompressPrimitiveCandidate(*geometry, {0, 1, 2}, params).decision ==
+           DracoDecision::Invalid);
+
+    geometry->setTexCoordArray(0, nullptr);
+    osg::ref_ptr<osg::Vec3Array> overall_normals = new osg::Vec3Array(3);
+    geometry->setNormalArray(overall_normals, osg::Array::BIND_OVERALL);
+    assert(CompressPrimitiveCandidate(*geometry, {0, 1, 2}, params).decision ==
+           DracoDecision::Invalid);
+    geometry->setNormalArray(nullptr);
+
+}
+
+void draco_candidate_keeps_tiny_payload_uncompressed_when_not_smaller() {
+    osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+    osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+    vertices->push_back({0.0f, 0.0f, 0.0f});
+    vertices->push_back({1.0f, 0.0f, 0.0f});
+    vertices->push_back({0.0f, 1.0f, 0.0f});
+    geometry->setVertexArray(vertices);
+
+    DracoCompressionParams params;
+    params.enable_compression = true;
+    const DracoPrimitiveResult result =
+        CompressPrimitiveCandidate(*geometry, {0, 1, 2}, params);
+    assert(result.decision == DracoDecision::NoSizeBenefit);
+    assert(!result.data.empty());
+    assert(result.point_count == 3);
+    assert(result.raw_payload_bytes == 39);
+}
+
+void draco_candidate_adopts_a_beneficial_non_degenerate_grid() {
+    constexpr std::uint32_t side = 16;
+    osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+    osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+    osg::ref_ptr<osg::Vec3Array> normals = new osg::Vec3Array();
+    osg::ref_ptr<osg::Vec2Array> texcoords = new osg::Vec2Array();
+    for (std::uint32_t y = 0; y < side; ++y) {
+        for (std::uint32_t x = 0; x < side; ++x) {
+            vertices->push_back({
+                static_cast<float>(x), static_cast<float>(y), 0.0f});
+            normals->push_back({0.0f, 0.0f, 1.0f});
+            texcoords->push_back({
+                static_cast<float>(x) / static_cast<float>(side - 1),
+                static_cast<float>(y) / static_cast<float>(side - 1)});
+        }
+    }
+    geometry->setVertexArray(vertices);
+    geometry->setNormalArray(normals, osg::Array::BIND_PER_VERTEX);
+    geometry->setTexCoordArray(0, texcoords, osg::Array::BIND_PER_VERTEX);
+
+    std::vector<std::uint32_t> indices;
+    for (std::uint32_t y = 0; y + 1 < side; ++y) {
+        for (std::uint32_t x = 0; x + 1 < side; ++x) {
+            const std::uint32_t lower_left = y * side + x;
+            const std::uint32_t lower_right = lower_left + 1;
+            const std::uint32_t upper_left = lower_left + side;
+            const std::uint32_t upper_right = upper_left + 1;
+            indices.insert(indices.end(), {
+                lower_left, lower_right, upper_right,
+                lower_left, upper_right, upper_left});
+        }
+    }
+
+    const DracoPrimitiveResult result = CompressPrimitiveCandidate(
+        *geometry, indices, DracoCompressionParams{});
+
+    assert(result.decision == DracoDecision::Adopted);
+    assert(!result.data.empty());
+    assert(result.data.size() < result.raw_payload_bytes);
+    assert(result.point_count == vertices->size());
+    assert(result.source_vertex_indices.size() == result.point_count);
+    assert(result.local_triangle_indices.size() == indices.size());
+    assert(result.position_attribute_id >= 0);
+    assert(result.normal_attribute_id >= 0);
+    assert(result.texcoord_attribute_id >= 0);
+    assert(result.position_min == osg::Vec3f(0.0f, 0.0f, 0.0f));
+    assert(result.position_max == osg::Vec3f(15.0f, 15.0f, 0.0f));
+    assert(DracoCompressionParams{}.position_quantization_bits == 14);
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const std::uint32_t local_index = result.local_triangle_indices[i];
+        assert(local_index < result.source_vertex_indices.size());
+        assert(result.source_vertex_indices[local_index] == indices[i]);
+    }
+}
+
 void draco_accepts_one_valid_triangle_list() {
     osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
     osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
@@ -642,7 +798,7 @@ void draco_accepts_one_valid_triangle_list() {
     assert(!encoded.empty());
 }
 
-void draco_rejects_draw_arrays_subranges() {
+void draco_wrapper_normalizes_draw_arrays_subranges() {
     osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
     osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
     for (int i = 0; i < 6; ++i) {
@@ -656,11 +812,11 @@ void draco_rejects_draw_arrays_subranges() {
     std::vector<unsigned char> encoded;
     size_t encoded_size = 0;
 
-    assert(!compress_mesh_geometry(
+    assert(compress_mesh_geometry(
         geometry, params, encoded, encoded_size,
         nullptr, nullptr, nullptr, nullptr, nullptr));
-    assert(encoded.empty());
-    assert(encoded_size == 0);
+    assert(!encoded.empty());
+    assert(encoded_size == encoded.size());
 }
 
 osg::ref_ptr<osg::Geometry> make_indexed_triangle_geometry() {
@@ -729,6 +885,62 @@ void validates_ktx2_identifier_before_assigning_mime_type() {
     assert(IsValidKtx2Data(valid));
 }
 
+void draco_size_decision_rejects_empty_encoded_payload() {
+    std::size_t raw_payload_bytes = 999;
+    assert(mesh_processor_detail::ClassifyDracoCandidateSize(
+               0, 3, 1, 3, sizeof(float) * 3, raw_payload_bytes) ==
+           DracoDecision::EncodeFailed);
+    assert(raw_payload_bytes == 39);
+
+    assert(mesh_processor_detail::ClassifyDracoCandidateSize(
+               38, 3, 1, 3, sizeof(float) * 3, raw_payload_bytes) ==
+           DracoDecision::Adopted);
+    assert(raw_payload_bytes == 39);
+    assert(mesh_processor_detail::ClassifyDracoCandidateSize(
+               39, 3, 1, 3, sizeof(float) * 3, raw_payload_bytes) ==
+           DracoDecision::NoSizeBenefit);
+    assert(raw_payload_bytes == 39);
+}
+
+void draco_raw_payload_size_rejects_multiply_and_add_overflow() {
+    const std::size_t maximum = std::numeric_limits<std::size_t>::max();
+    std::size_t raw_payload_bytes = 999;
+
+    assert(mesh_processor_detail::ClassifyDracoCandidateSize(
+               1, maximum, 2, 1, 1, raw_payload_bytes) ==
+           DracoDecision::Invalid);
+    assert(raw_payload_bytes == 0);
+
+    raw_payload_bytes = 999;
+    assert(mesh_processor_detail::ClassifyDracoCandidateSize(
+               1, 1, 1, maximum, 2, raw_payload_bytes) ==
+           DracoDecision::Invalid);
+    assert(raw_payload_bytes == 0);
+
+    raw_payload_bytes = 999;
+    assert(mesh_processor_detail::ClassifyDracoCandidateSize(
+               1, maximum / 2, 2, 1, 2, raw_payload_bytes) ==
+           DracoDecision::Invalid);
+    assert(raw_payload_bytes == 0);
+}
+
+void draco_count_validation_matches_uint32_sentinel_boundaries() {
+    const std::size_t maximum_draco_count =
+        std::numeric_limits<std::uint32_t>::max();
+
+    assert(mesh_processor_detail::CanRepresentDracoCounts(
+        maximum_draco_count, maximum_draco_count));
+    assert(!mesh_processor_detail::CanRepresentDracoCounts(
+        maximum_draco_count + 1, maximum_draco_count));
+    assert(!mesh_processor_detail::CanRepresentDracoCounts(
+        maximum_draco_count, maximum_draco_count + 1));
+
+    assert(mesh_processor_detail::CanAppendDracoPoint(
+        maximum_draco_count - 1));
+    assert(!mesh_processor_detail::CanAppendDracoPoint(
+        maximum_draco_count));
+}
+
 } // namespace
 
 int main() {
@@ -755,9 +967,16 @@ int main() {
     primitive_simplification_rejects_mismatched_and_non_finite_attributes();
     non_triangle_geometry_is_rejected_without_mutation();
     every_triangle_primitive_is_processed_without_replacing_vertices();
+    draco_candidates_remap_vertices_in_stable_first_use_order_independently();
+    draco_candidate_rejects_invalid_degenerate_and_mismatched_inputs();
+    draco_candidate_keeps_tiny_payload_uncompressed_when_not_smaller();
+    draco_candidate_adopts_a_beneficial_non_degenerate_grid();
+    draco_size_decision_rejects_empty_encoded_payload();
+    draco_raw_payload_size_rejects_multiply_and_add_overflow();
+    draco_count_validation_matches_uint32_sentinel_boundaries();
     draco_rejects_multiple_primitive_sets_instead_of_reusing_first_stream();
     draco_accepts_one_valid_triangle_list();
-    draco_rejects_draw_arrays_subranges();
+    draco_wrapper_normalizes_draw_arrays_subranges();
     draco_rejects_mismatched_normal_array();
     draco_rejects_mismatched_texcoord_array();
     validates_ktx2_identifier_before_assigning_mime_type();

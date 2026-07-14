@@ -41,6 +41,60 @@ struct DracoCompressionParams {
     bool enable_compression = false;      // Whether to enable Draco compression
 };
 
+enum class DracoDecision {
+    Adopted,
+    Unsupported,
+    Invalid,
+    EncodeFailed,
+    NoSizeBenefit,
+};
+
+namespace mesh_processor_detail {
+
+// Classify an encoded candidate using checked local raw-payload arithmetic.
+// raw_payload_bytes is reset to zero on arithmetic overflow. A successful Draco
+// status with zero output bytes is an encoding failure, never a size win.
+DracoDecision ClassifyDracoCandidateSize(
+    std::size_t encoded_bytes,
+    std::size_t index_count,
+    std::size_t index_component_bytes,
+    std::size_t point_count,
+    std::size_t attribute_bytes_per_point,
+    std::size_t& raw_payload_bytes);
+
+// Draco PointIndex/FaceIndex use uint32_t and reserve UINT32_MAX as their
+// invalid sentinel. Counts may equal UINT32_MAX, but appending another local
+// point when the current count is already UINT32_MAX would require that
+// sentinel as a real index.
+bool CanRepresentDracoCounts(std::size_t point_count, std::size_t face_count);
+bool CanAppendDracoPoint(std::size_t current_point_count);
+
+} // namespace mesh_processor_detail
+
+// A result belongs to exactly one glTF primitive.  The source-to-local mapping,
+// remapped triangle stream, encoded bytes, and Draco attribute ids are kept
+// together so a writer cannot accidentally reuse primitive A's state for
+// primitive B.
+struct DracoPrimitiveResult {
+    DracoDecision decision = DracoDecision::Invalid;
+    std::vector<unsigned char> data;
+    std::vector<std::uint32_t> source_vertex_indices;
+    std::vector<std::uint32_t> local_triangle_indices;
+    std::size_t point_count = 0;
+    std::size_t raw_payload_bytes = 0;
+    int position_attribute_id = -1;
+    int normal_attribute_id = -1;
+    int texcoord_attribute_id = -1;
+    osg::Vec3f position_min;
+    osg::Vec3f position_max;
+};
+
+DracoPrimitiveResult CompressPrimitiveCandidate(
+    const osg::Geometry& geometry,
+    const std::vector<std::uint32_t>& global_triangle_indices,
+    const DracoCompressionParams& params);
+
+
 // Result of converting one supported OSG surface primitive to an explicit
 // GL_TRIANGLES index stream. The source PrimitiveSet is read-only and is never
 // rewritten; callers decide transactionally whether to replace it.
