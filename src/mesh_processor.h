@@ -69,6 +69,11 @@ DracoDecision ClassifyDracoCandidateSize(
 bool CanRepresentDracoCounts(std::size_t point_count, std::size_t face_count);
 bool CanAppendDracoPoint(std::size_t current_point_count);
 
+// Small textures usually spend more bytes on extra mip levels and KTX2
+// metadata than they save at runtime. The inclusive 256-pixel threshold is a
+// deterministic policy shared by candidate construction and regression tests.
+bool ShouldGenerateTextureMipmaps(int width, int height);
+
 } // namespace mesh_processor_detail
 
 // A result belongs to exactly one glTF primitive.  The source-to-local mapping,
@@ -140,11 +145,54 @@ PrimitiveSimplificationResult SimplifyPrimitiveCandidate(
     const SimplificationParams& params);
 
 
+// Encoded bytes and their MIME type travel together so a caller cannot label
+// JPEG/PNG fallback bytes as KTX2. has_mipmaps describes the encoded payload.
+struct EncodedTexture {
+    std::vector<unsigned char> data;
+    std::string mime_type;
+    bool has_mipmaps = false;
+};
+
+// Both the portable candidate and the selected candidate are retained for the
+// OSGB writer. File extensions and KHR_texture_basisu are writer concerns and
+// must be derived from selected.mime_type, never from the request flag.
+struct TextureCandidateSet {
+    EncodedTexture standard;
+    // Retain a successfully encoded and signature-validated KTX2 candidate even
+    // when its disk bytes are larger and standard is selected. This keeps the
+    // mip metadata auditable and lets later tile-level selection reuse bytes
+    // without depending on a particular Basis compression ratio.
+    EncodedTexture ktx2;
+    EncodedTexture selected;
+    bool ktx2_attempted = false;
+    bool ktx2_selected = false;
+    std::uint64_t estimated_standard_gpu_bytes = 0;
+    std::uint64_t estimated_selected_gpu_bytes = 0;
+};
+
+EncodedTexture SelectTextureCandidate(
+    const EncodedTexture& standard,
+    const EncodedTexture& ktx2);
+
+bool BuildTextureCandidates(
+    osg::Texture* texture,
+    bool enable_ktx2,
+    TextureCandidateSet& output);
+
 // Function to compress image data to KTX2 using Basis Universal
 bool IsValidKtx2Data(const std::vector<unsigned char>& data);
 
 bool compress_to_ktx2(const std::vector<unsigned char>& rgba_data, int width, int height,
+                      bool generate_mipmaps,
                       std::vector<unsigned char>& ktx2_data);
+
+// Legacy callers that do not choose a mip policy keep their previous no-policy
+// behavior; new candidate construction always passes the decision explicitly.
+inline bool compress_to_ktx2(const std::vector<unsigned char>& rgba_data,
+                             int width, int height,
+                             std::vector<unsigned char>& ktx2_data) {
+    return compress_to_ktx2(rgba_data, width, height, true, ktx2_data);
+}
 
 // Simplify a validated triangle-list index buffer using meshoptimizer.
 // The vertex and source-index arrays are intentionally not remapped or compacted:
@@ -171,9 +219,9 @@ bool compress_mesh_geometry(osg::Geometry* geometry, const DracoCompressionParam
                            int* out_texcoord_att_id = nullptr, int* out_batchid_att_id = nullptr,
                            const std::vector<float>* batchIds = nullptr);
 
-// Encode the first texture image. When compression is requested, KTX2 is tried
-// first; a failure falls back to PNG for alpha images or JPEG for RGB images.
-// mime_type always describes the actual bytes returned in image_data.
+// Compatibility wrapper: build both candidates, then return only the selected
+// bytes. mime_type always describes image_data; writers decide extension and
+// KHR_texture_basisu from that MIME value.
 bool process_texture(osg::Texture* tex, std::vector<unsigned char>& image_data, std::string& mime_type, bool enable_texture_compress = false);
 
 #endif // MESH_PROCESSOR_H

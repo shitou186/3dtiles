@@ -320,6 +320,20 @@ PrimitiveConversionStatus ExtractTriangleIndices(
 }
 
 
+namespace mesh_processor_detail {
+
+bool ShouldGenerateTextureMipmaps(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    // Mip chains add about one third to decoded GPU memory and add container
+    // overhead. Restrict them to textures whose largest dimension reaches 256
+    // pixels so tiny OSGB textures do not grow for negligible visual benefit.
+    return std::max(width, height) >= 256;
+}
+
+} // namespace mesh_processor_detail
+
 bool IsValidKtx2Data(const std::vector<unsigned char>& data) {
     static constexpr unsigned char kIdentifier[] = {
         0xab, 'K', 'T', 'X', ' ', '2', '0', 0xbb,
@@ -328,61 +342,98 @@ bool IsValidKtx2Data(const std::vector<unsigned char>& data) {
            std::equal(std::begin(kIdentifier), std::end(kIdentifier), data.begin());
 }
 
-// Function to compress image data to KTX2 using Basis Universal
-bool compress_to_ktx2(const std::vector<unsigned char>& rgba_data, int width, int height,
+namespace {
+
+bool estimate_texture_gpu_bytes(int width, int height, bool has_mipmaps,
+                                std::uint64_t& result) {
+    result = 0;
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    const std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t w = static_cast<std::uint64_t>(width);
+    const std::uint64_t h = static_cast<std::uint64_t>(height);
+    if (w > maximum / h) {
+        return false;
+    }
+    const std::uint64_t pixels = w * h;
+    if (pixels > maximum / 4) {
+        return false;
+    }
+    const std::uint64_t base = pixels * 4;
+    const std::uint64_t mip_overhead = has_mipmaps ? base / 3 : 0;
+    if (base > maximum - mip_overhead) {
+        return false;
+    }
+    result = base + mip_overhead;
+    return true;
+}
+
+bool ktx2_has_multiple_levels(const std::vector<unsigned char>& data) {
+    if (!IsValidKtx2Data(data) || data.size() < 44) {
+        return false;
+    }
+    const std::uint32_t level_count =
+        static_cast<std::uint32_t>(data[40]) |
+        (static_cast<std::uint32_t>(data[41]) << 8) |
+        (static_cast<std::uint32_t>(data[42]) << 16) |
+        (static_cast<std::uint32_t>(data[43]) << 24);
+    return level_count > 1;
+}
+
+} // namespace
+
+bool compress_to_ktx2(const std::vector<unsigned char>& rgba_data,
+                      int width, int height, bool generate_mipmaps,
                       std::vector<unsigned char>& ktx2_data) {
     ktx2_data.clear();
     try {
         if (width <= 0 || height <= 0) {
             return false;
         }
-
-        const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
-        if (pixel_count > std::numeric_limits<size_t>::max() / 4 ||
+        const std::size_t w = static_cast<std::size_t>(width);
+        const std::size_t h = static_cast<std::size_t>(height);
+        if (w > std::numeric_limits<std::size_t>::max() / h) {
+            return false;
+        }
+        const std::size_t pixel_count = w * h;
+        if (pixel_count > std::numeric_limits<std::size_t>::max() / 4 ||
             rgba_data.size() != pixel_count * 4) {
             return false;
         }
 
-        // Serialize separate encoder invocations; Basis may still parallelize
-        // the work inside this invocation via cFlagThreaded.
+        // This process-wide lock starts immediately before Basis initialization
+        // and ends after basis_compress returns. JPEG/PNG encoding, candidate
+        // comparison, and statistics stay outside it. cFlagThreaded remains set
+        // because it controls worker threads inside this one serialized call.
         std::lock_guard<std::mutex> lock(g_basisu_mutex);
-
-        // Initialization is process-wide and must happen exactly once.
         static std::once_flag basisu_initialized;
-        std::call_once(basisu_initialized, []() {
-            basisu::basisu_encoder_init();
-        });
+        std::call_once(basisu_initialized, []() { basisu::basisu_encoder_init(); });
 
         basisu::vector<basisu::image> source_images;
         source_images.push_back(basisu::image(rgba_data.data(), width, height, 4));
         constexpr unsigned int quality_level = 128;
-        std::size_t file_size = 0;
-
-        // cFlagThreaded is intentionally retained: the outer mutex prevents
-        // concurrent encoder instances, while this flag speeds up one instance.
         unsigned int basis_flags = quality_level | basisu::cFlagKTX2 |
-                                   basisu::cFlagGenMipsWrap | basisu::cFlagThreaded;
+                                   basisu::cFlagThreaded;
+        if (generate_mipmaps) {
+            basis_flags |= basisu::cFlagGenMipsWrap;
+        }
 #ifdef DEBUG
         basis_flags |= basisu::cFlagDebug | basisu::cFlagPrintStatus;
 #endif
+        std::size_t file_size = 0;
         std::unique_ptr<void, BasisDataDeleter> encoded(basisu::basis_compress(
-            basist::basis_tex_format::cETC1S, source_images,
-            basis_flags, 1.0f,
-            &file_size, nullptr
-        ));
-
+            basist::basis_tex_format::cETC1S, source_images, basis_flags, 1.0f,
+            &file_size, nullptr));
         if (!encoded || file_size == 0) {
             return false;
         }
-
-        // RAII guarantees basis_free_data() even if vector allocation throws.
         const auto* begin = static_cast<const unsigned char*>(encoded.get());
         ktx2_data.assign(begin, begin + file_size);
         if (!IsValidKtx2Data(ktx2_data)) {
             ktx2_data.clear();
             return false;
         }
-
         return true;
     } catch (...) {
         ktx2_data.clear();
@@ -390,106 +441,166 @@ bool compress_to_ktx2(const std::vector<unsigned char>& rgba_data, int width, in
     }
 }
 
-// Convert one OSG image into a glTF-supported embedded image.  The MIME type is
-// part of the result contract: callers must decide whether to emit
-// KHR_texture_basisu from this value, never merely from the request flag.
-bool process_texture(osg::Texture* tex, std::vector<unsigned char>& image_data,
+EncodedTexture SelectTextureCandidate(const EncodedTexture& standard,
+                                      const EncodedTexture& ktx2) {
+    // Compare actual container bytes, including headers and mip levels. GPU
+    // estimates are diagnostic only. Equal-sized valid KTX2 wins; a failed,
+    // empty, malformed, or larger candidate preserves both standard bytes and
+    // their MIME type.
+    if (ktx2.mime_type == "image/ktx2" && IsValidKtx2Data(ktx2.data) &&
+        !ktx2.data.empty() && ktx2.data.size() <= standard.data.size()) {
+        return ktx2;
+    }
+    return standard;
+}
+
+bool BuildTextureCandidates(osg::Texture* texture, bool enable_ktx2,
+                            TextureCandidateSet& output) {
+    output = TextureCandidateSet{};
+    try {
+        if (!texture || texture->getNumImages() == 0) {
+            return false;
+        }
+        const osg::Image* image = texture->getImage(0);
+        if (!image || !image->data() || image->s() <= 0 || image->t() <= 0 ||
+            image->getDataType() != GL_UNSIGNED_BYTE) {
+            return false;
+        }
+
+        const int width = image->s();
+        const int height = image->t();
+        const GLenum format = image->getPixelFormat();
+        const std::size_t source_channels =
+            (format == GL_RGB || format == GL_BGR) ? 3 :
+            (format == GL_RGBA || format == GL_BGRA) ? 4 : 0;
+        if (source_channels == 0 ||
+            width > std::numeric_limits<int>::max() / 4) {
+            return false;
+        }
+        const std::size_t w = static_cast<std::size_t>(width);
+        const std::size_t h = static_cast<std::size_t>(height);
+        if (w > std::numeric_limits<std::size_t>::max() / h) {
+            return false;
+        }
+        const std::size_t pixel_count = w * h;
+        if (pixel_count > std::numeric_limits<std::size_t>::max() / 4) {
+            return false;
+        }
+
+        const std::size_t packed_row_size = w * source_channels;
+        const std::size_t row_step = image->getRowStepInBytes();
+        const std::size_t total_size = image->getTotalSizeInBytes();
+        if (row_step < packed_row_size ||
+            h - 1 > (std::numeric_limits<std::size_t>::max() - packed_row_size) /
+                        row_step ||
+            total_size < (h - 1) * row_step + packed_row_size) {
+            return false;
+        }
+
+        const bool source_has_alpha = source_channels == 4;
+        const bool source_is_bgr = format == GL_BGR || format == GL_BGRA;
+        std::vector<unsigned char> rgba(pixel_count * 4);
+        std::vector<unsigned char> rgb;
+        if (!source_has_alpha) {
+            rgb.resize(pixel_count * 3);
+        }
+
+        // Normalize padded rows and BGR channel order exactly once. RGBA feeds
+        // PNG/KTX2; RGB is filled in the same pass only for the JPEG candidate.
+        const unsigned char* source = image->data();
+        for (std::size_t row = 0; row < h; ++row) {
+            const unsigned char* source_row = source + row * row_step;
+            for (std::size_t column = 0; column < w; ++column) {
+                const unsigned char* source_pixel =
+                    source_row + column * source_channels;
+                const std::size_t pixel = row * w + column;
+                const unsigned char red = source_pixel[source_is_bgr ? 2 : 0];
+                const unsigned char green = source_pixel[1];
+                const unsigned char blue = source_pixel[source_is_bgr ? 0 : 2];
+                const unsigned char alpha = source_has_alpha ? source_pixel[3] : 255;
+                rgba[pixel * 4 + 0] = red;
+                rgba[pixel * 4 + 1] = green;
+                rgba[pixel * 4 + 2] = blue;
+                rgba[pixel * 4 + 3] = alpha;
+                if (!source_has_alpha) {
+                    rgb[pixel * 3 + 0] = red;
+                    rgb[pixel * 3 + 1] = green;
+                    rgb[pixel * 3 + 2] = blue;
+                }
+            }
+        }
+
+        std::vector<char> standard_bytes;
+        int write_ok = 0;
+        if (source_has_alpha) {
+            // PNG is required for RGBA/BGRA. JPEG cannot preserve alpha, even
+            // when all alpha samples in a particular source happen to be 255.
+            write_ok = stbi_write_png_to_func(write_buf, &standard_bytes, width,
+                                              height, 4, rgba.data(), width * 4);
+            output.standard.mime_type = "image/png";
+        } else {
+            write_ok = stbi_write_jpg_to_func(write_buf, &standard_bytes, width,
+                                              height, 3, rgb.data(), 80);
+            output.standard.mime_type = "image/jpeg";
+        }
+        if (write_ok == 0 || standard_bytes.empty()) {
+            output = TextureCandidateSet{};
+            return false;
+        }
+        output.standard.data.assign(standard_bytes.begin(), standard_bytes.end());
+        output.selected = output.standard;
+        if (!estimate_texture_gpu_bytes(width, height, false,
+                                        output.estimated_standard_gpu_bytes)) {
+            output = TextureCandidateSet{};
+            return false;
+        }
+        output.estimated_selected_gpu_bytes = output.estimated_standard_gpu_bytes;
+
+        if (enable_ktx2) {
+            output.ktx2_attempted = true;
+            const bool generate_mipmaps =
+                mesh_processor_detail::ShouldGenerateTextureMipmaps(width, height);
+            EncodedTexture ktx2;
+            if (compress_to_ktx2(rgba, width, height, generate_mipmaps,
+                                 ktx2.data)) {
+                ktx2.mime_type = "image/ktx2";
+                ktx2.has_mipmaps = ktx2_has_multiple_levels(ktx2.data);
+                // Keep valid bytes even when the exact-size selector chooses the
+                // standard image. Failed/empty/invalid encodes never reach this
+                // assignment, so output.ktx2 remains its empty default.
+                output.ktx2 = std::move(ktx2);
+                output.selected =
+                    SelectTextureCandidate(output.standard, output.ktx2);
+                output.ktx2_selected = output.selected.mime_type == "image/ktx2";
+                if (output.ktx2_selected &&
+                    !estimate_texture_gpu_bytes(width, height,
+                                                output.selected.has_mipmaps,
+                                                output.estimated_selected_gpu_bytes)) {
+                    output = TextureCandidateSet{};
+                    return false;
+                }
+            }
+        }
+        return true;
+    } catch (...) {
+        output = TextureCandidateSet{};
+        return false;
+    }
+}
+
+// Compatibility wrapper for FBX/SHP and older callers. It owns no filename or
+// glTF extension policy: the writer must derive extension and KHR_texture_basisu
+// solely from this returned MIME type, not from the compression request flag.
+bool process_texture(osg::Texture* texture, std::vector<unsigned char>& image_data,
                      std::string& mime_type, bool enable_texture_compress) {
     image_data.clear();
     mime_type.clear();
-
-    if (!tex || tex->getNumImages() == 0) {
+    TextureCandidateSet candidates;
+    if (!BuildTextureCandidates(texture, enable_texture_compress, candidates)) {
         return false;
     }
-    const osg::Image* image = tex->getImage(0);
-    if (!image || !image->data() || image->s() <= 0 || image->t() <= 0 ||
-        image->getDataType() != GL_UNSIGNED_BYTE) {
-        return false;
-    }
-
-    const int width = image->s();
-    const int height = image->t();
-    if (width > std::numeric_limits<int>::max() / 4) {
-        return false;
-    }
-    const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
-    if (pixel_count > std::numeric_limits<size_t>::max() / 4) {
-        return false;
-    }
-
-    const GLenum format = image->getPixelFormat();
-    const size_t source_channels = (format == GL_RGB || format == GL_BGR) ? 3 :
-                                   (format == GL_RGBA || format == GL_BGRA) ? 4 : 0;
-    if (source_channels == 0) {
-        // Do not silently replace unsupported source data with a white texture:
-        // that hides conversion failures and produces visually incorrect tiles.
-        return false;
-    }
-
-    const size_t packed_row_size = static_cast<size_t>(width) * source_channels;
-    const size_t row_step = image->getRowStepInBytes();
-    const size_t total_size = image->getTotalSizeInBytes();
-    if (row_step < packed_row_size ||
-        static_cast<size_t>(height - 1) > (std::numeric_limits<size_t>::max() - packed_row_size) / row_step ||
-        total_size < static_cast<size_t>(height - 1) * row_step + packed_row_size) {
-        return false;
-    }
-
-    std::vector<unsigned char> rgba(pixel_count * 4);
-    std::vector<unsigned char> rgb(pixel_count * 3);
-    const unsigned char* source = image->data();
-    const bool source_has_alpha = source_channels == 4;
-    for (int row = 0; row < height; ++row) {
-        const unsigned char* source_row = source + static_cast<size_t>(row) * row_step;
-        for (int column = 0; column < width; ++column) {
-            const unsigned char* source_pixel = source_row + static_cast<size_t>(column) * source_channels;
-            const size_t pixel = static_cast<size_t>(row) * width + column;
-            const bool source_is_bgr = format == GL_BGR || format == GL_BGRA;
-            const unsigned char red = source_pixel[source_is_bgr ? 2 : 0];
-            const unsigned char green = source_pixel[1];
-            const unsigned char blue = source_pixel[source_is_bgr ? 0 : 2];
-            const unsigned char alpha = source_has_alpha ? source_pixel[3] : 255;
-
-            rgb[pixel * 3 + 0] = red;
-            rgb[pixel * 3 + 1] = green;
-            rgb[pixel * 3 + 2] = blue;
-            rgba[pixel * 4 + 0] = red;
-            rgba[pixel * 4 + 1] = green;
-            rgba[pixel * 4 + 2] = blue;
-            rgba[pixel * 4 + 3] = alpha;
-        }
-    }
-
-    if (enable_texture_compress) {
-        std::vector<unsigned char> ktx2_data;
-        if (compress_to_ktx2(rgba, width, height, ktx2_data)) {
-            image_data = std::move(ktx2_data);
-            mime_type = "image/ktx2";
-            return true;
-        }
-        // Compression failure is recoverable.  Fall through to a standard glTF
-        // image format and let the returned MIME type drive glTF metadata.
-    }
-
-    std::vector<char> encoded;
-    int write_ok = 0;
-    if (source_has_alpha) {
-        // JPEG cannot preserve alpha.  PNG is the lossless fallback for RGBA and
-        // BGRA sources, including images whose alpha happens to be fully opaque.
-        write_ok = stbi_write_png_to_func(write_buf, &encoded, width, height, 4,
-                                          rgba.data(), width * 4);
-        mime_type = "image/png";
-    } else {
-        write_ok = stbi_write_jpg_to_func(write_buf, &encoded, width, height, 3,
-                                          rgb.data(), 80);
-        mime_type = "image/jpeg";
-    }
-
-    if (write_ok == 0 || encoded.empty()) {
-        mime_type.clear();
-        return false;
-    }
-    image_data.assign(encoded.begin(), encoded.end());
+    image_data = std::move(candidates.selected.data);
+    mime_type = std::move(candidates.selected.mime_type);
     return true;
 }
 

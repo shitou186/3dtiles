@@ -1,5 +1,8 @@
 #include "mesh_processor.h"
 
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
 #include <osg/Geometry>
 #include <osg/Image>
 #include <osg/PrimitiveSet>
@@ -200,6 +203,92 @@ void invalid_texture_is_reported_instead_of_replaced_with_white_jpeg() {
     assert(!ok);
     assert(image_data.empty());
     assert(mime_type.empty());
+
+    TextureCandidateSet candidates;
+    candidates.ktx2.data = {1, 2, 3};
+    candidates.ktx2.mime_type = "image/ktx2";
+    candidates.ktx2_attempted = true;
+    assert(!BuildTextureCandidates(nullptr, true, candidates));
+    assert(candidates.ktx2.data.empty());
+    assert(candidates.ktx2.mime_type.empty());
+    assert(!candidates.ktx2_attempted);
+}
+
+
+std::vector<unsigned char> make_valid_ktx2_bytes(std::size_t size) {
+    const std::array<unsigned char, 12> signature = {
+        0xab, 'K', 'T', 'X', ' ', '2', '0', 0xbb,
+        0x0d, 0x0a, 0x1a, 0x0a};
+    assert(size >= signature.size());
+    std::vector<unsigned char> data(size, 0);
+    std::copy(signature.begin(), signature.end(), data.begin());
+    return data;
+}
+
+void texture_selection_never_selects_a_larger_or_invalid_ktx2() {
+    EncodedTexture standard{std::vector<unsigned char>(16, 1), "image/jpeg", false};
+    EncodedTexture larger_ktx2{make_valid_ktx2_bytes(17), "image/ktx2", true};
+    EncodedTexture equal_ktx2{make_valid_ktx2_bytes(16), "image/ktx2", true};
+    EncodedTexture empty_ktx2{{}, "image/ktx2", true};
+    EncodedTexture invalid_ktx2{std::vector<unsigned char>(15, 0), "image/ktx2", true};
+    const EncodedTexture larger_result = SelectTextureCandidate(standard, larger_ktx2);
+    const EncodedTexture equal_result = SelectTextureCandidate(standard, equal_ktx2);
+    const EncodedTexture empty_result = SelectTextureCandidate(standard, empty_ktx2);
+    const EncodedTexture invalid_result = SelectTextureCandidate(standard, invalid_ktx2);
+    assert(larger_result.mime_type == "image/jpeg" && larger_result.data == standard.data);
+    assert(equal_result.mime_type == "image/ktx2" && equal_result.data == equal_ktx2.data);
+    assert(empty_result.mime_type == "image/jpeg" && empty_result.data == standard.data);
+    assert(invalid_result.mime_type == "image/jpeg" && invalid_result.data == standard.data);
+}
+
+void texture_mipmap_policy_changes_at_256_pixels() {
+    assert(!mesh_processor_detail::ShouldGenerateTextureMipmaps(255, 1));
+    assert(!mesh_processor_detail::ShouldGenerateTextureMipmaps(1, 255));
+    assert(mesh_processor_detail::ShouldGenerateTextureMipmaps(256, 1));
+    assert(mesh_processor_detail::ShouldGenerateTextureMipmaps(1, 256));
+}
+
+std::uint32_t ktx2_level_count(const std::vector<unsigned char>& data) {
+    assert(IsValidKtx2Data(data));
+    assert(data.size() >= 44);
+    return static_cast<std::uint32_t>(data[40]) |
+           (static_cast<std::uint32_t>(data[41]) << 8) |
+           (static_cast<std::uint32_t>(data[42]) << 16) |
+           (static_cast<std::uint32_t>(data[43]) << 24);
+}
+
+void real_texture_candidates_apply_the_256_pixel_mipmap_boundary() {
+    for (int width : {255, 256}) {
+        constexpr int height = 4;
+        osg::ref_ptr<osg::Image> image = new osg::Image();
+        image->allocateImage(width, height, 1, GL_RGBA, GL_UNSIGNED_BYTE, 1);
+        std::uint32_t state = 0x9e3779b9u;
+        for (std::size_t offset = 0; offset < image->getTotalSizeInBytes(); ++offset) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            image->data()[offset] = static_cast<unsigned char>(state);
+        }
+        osg::ref_ptr<osg::Texture2D> texture = new osg::Texture2D(image);
+        TextureCandidateSet candidates;
+        assert(BuildTextureCandidates(texture, true, candidates));
+        assert(candidates.ktx2_attempted);
+        assert(IsValidKtx2Data(candidates.ktx2.data));
+        assert(candidates.ktx2.has_mipmaps == (width == 256));
+        const std::uint32_t level_count = ktx2_level_count(candidates.ktx2.data);
+        assert(width == 255 ? level_count == 1 : level_count > 1);
+
+        const EncodedTexture expected =
+            SelectTextureCandidate(candidates.standard, candidates.ktx2);
+        assert(candidates.selected.data == expected.data);
+        assert(candidates.selected.mime_type == expected.mime_type);
+        assert(candidates.ktx2_selected ==
+               (candidates.selected.mime_type == "image/ktx2"));
+        const std::uint64_t base = static_cast<std::uint64_t>(width) * height * 4;
+        assert(candidates.estimated_standard_gpu_bytes == base);
+        assert(candidates.estimated_selected_gpu_bytes ==
+               base + (candidates.selected.has_mipmaps ? base / 3 : 0));
+    }
 }
 
 void padded_rgba_texture_falls_back_to_png_without_losing_alpha() {
@@ -212,15 +301,59 @@ void padded_rgba_texture_falls_back_to_png_without_losing_alpha() {
     second[0] = 0; second[1] = 255; second[2] = 0; second[3] = 128;
 
     osg::ref_ptr<osg::Texture2D> texture = new osg::Texture2D(image);
-    std::vector<unsigned char> encoded;
-    std::string mime_type;
-    const bool ok = process_texture(texture, encoded, mime_type, false);
+    TextureCandidateSet candidates;
+    const bool ok = BuildTextureCandidates(texture, false, candidates);
 
     const unsigned char png_signature[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
     assert(ok);
-    assert(mime_type == "image/png");
-    assert(encoded.size() >= std::size(png_signature));
-    assert(std::equal(std::begin(png_signature), std::end(png_signature), encoded.begin()));
+    assert(candidates.standard.mime_type == "image/png");
+    assert(candidates.selected.mime_type == "image/png");
+    assert(!candidates.ktx2_attempted);
+    assert(!candidates.ktx2_selected);
+    assert(candidates.standard.data.size() >= std::size(png_signature));
+    assert(std::equal(std::begin(png_signature), std::end(png_signature),
+                      candidates.standard.data.begin()));
+    assert(candidates.standard.data.size() <=
+           static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    int decoded_width = 0;
+    int decoded_height = 0;
+    int decoded_channels = 0;
+    stbi_uc* decoded = stbi_load_from_memory(
+        candidates.standard.data.data(),
+        static_cast<int>(candidates.standard.data.size()),
+        &decoded_width, &decoded_height, &decoded_channels, 4);
+    assert(decoded != nullptr);
+    assert(decoded_width == 1 && decoded_height == 2);
+    assert(decoded[0] == 255 && decoded[1] == 0 && decoded[2] == 0 && decoded[3] == 64);
+    assert(decoded[4] == 0 && decoded[5] == 255 && decoded[6] == 0 && decoded[7] == 128);
+    stbi_image_free(decoded);
+}
+
+void padded_bgra_texture_is_reordered_and_preserves_alpha() {
+    osg::ref_ptr<osg::Image> image = new osg::Image();
+    image->allocateImage(1, 2, 1, GL_BGRA, GL_UNSIGNED_BYTE, 8);
+    assert(image->getRowStepInBytes() > 4);
+    unsigned char* first = image->data(0, 0);
+    unsigned char* second = image->data(0, 1);
+    first[0] = 3; first[1] = 2; first[2] = 1; first[3] = 17;
+    second[0] = 30; second[1] = 20; second[2] = 10; second[3] = 129;
+
+    osg::ref_ptr<osg::Texture2D> texture = new osg::Texture2D(image);
+    TextureCandidateSet candidates;
+    assert(BuildTextureCandidates(texture, false, candidates));
+    assert(candidates.standard.mime_type == "image/png");
+    int decoded_width = 0;
+    int decoded_height = 0;
+    int decoded_channels = 0;
+    stbi_uc* decoded = stbi_load_from_memory(
+        candidates.standard.data.data(),
+        static_cast<int>(candidates.standard.data.size()),
+        &decoded_width, &decoded_height, &decoded_channels, 4);
+    assert(decoded != nullptr);
+    assert(decoded_width == 1 && decoded_height == 2);
+    assert(decoded[0] == 1 && decoded[1] == 2 && decoded[2] == 3 && decoded[3] == 17);
+    assert(decoded[4] == 10 && decoded[5] == 20 && decoded[6] == 30 && decoded[7] == 129);
+    stbi_image_free(decoded);
 }
 
 void padded_rgb_texture_falls_back_to_jpeg() {
@@ -233,14 +366,21 @@ void padded_rgb_texture_falls_back_to_jpeg() {
     second[0] = 0; second[1] = 255; second[2] = 0;
 
     osg::ref_ptr<osg::Texture2D> texture = new osg::Texture2D(image);
-    std::vector<unsigned char> encoded;
-    std::string mime_type;
-    const bool ok = process_texture(texture, encoded, mime_type, false);
+    TextureCandidateSet candidates;
+    const bool ok = BuildTextureCandidates(texture, false, candidates);
 
     assert(ok);
-    assert(mime_type == "image/jpeg");
-    assert(encoded.size() >= 2);
-    assert(encoded[0] == 0xff && encoded[1] == 0xd8);
+    assert(candidates.standard.mime_type == "image/jpeg");
+    assert(candidates.selected.mime_type == "image/jpeg");
+    assert(!candidates.ktx2_attempted);
+    assert(candidates.standard.data.size() >= 2);
+    assert(candidates.standard.data[0] == 0xff && candidates.standard.data[1] == 0xd8);
+
+    std::vector<unsigned char> wrapper_data;
+    std::string wrapper_mime;
+    assert(process_texture(texture, wrapper_data, wrapper_mime, false));
+    assert(wrapper_mime == candidates.selected.mime_type);
+    assert(wrapper_data == candidates.selected.data);
 }
 
 void valid_rgba_data_produces_a_ktx2_file() {
@@ -250,7 +390,7 @@ void valid_rgba_data_produces_a_ktx2_file() {
         rgba[pixel * 4 + 1] = static_cast<unsigned char>(255 - pixel * 7);
     }
     std::vector<unsigned char> encoded;
-    const bool ok = compress_to_ktx2(rgba, 4, 4, encoded);
+    const bool ok = compress_to_ktx2(rgba, 4, 4, false, encoded);
 
     const unsigned char ktx2_signature[] = {
         0xab, 'K', 'T', 'X', ' ', '2', '0', 0xbb, 0x0d, 0x0a, 0x1a, 0x0a};
@@ -267,7 +407,7 @@ void concurrent_ktx2_requests_are_serialized_safely() {
             std::vector<unsigned char> rgba(4 * 4 * 4, 255);
             rgba[0] = static_cast<unsigned char>(worker * 40);
             std::vector<unsigned char> encoded;
-            results[worker] = compress_to_ktx2(rgba, 4, 4, encoded) &&
+            results[worker] = compress_to_ktx2(rgba, 4, 4, false, encoded) &&
                               encoded.size() >= 4 && encoded[0] == 0xab;
         });
     }
@@ -956,7 +1096,11 @@ int main() {
     unsupported_modes_do_not_mutate_the_source();
     rejects_non_triangle_index_count_without_mutating_input();
     invalid_texture_is_reported_instead_of_replaced_with_white_jpeg();
+    texture_selection_never_selects_a_larger_or_invalid_ktx2();
+    texture_mipmap_policy_changes_at_256_pixels();
+    real_texture_candidates_apply_the_256_pixel_mipmap_boundary();
     padded_rgba_texture_falls_back_to_png_without_losing_alpha();
+    padded_bgra_texture_is_reordered_and_preserves_alpha();
     padded_rgb_texture_falls_back_to_jpeg();
     valid_rgba_data_produces_a_ktx2_file();
     concurrent_ktx2_requests_are_serialized_safely();
