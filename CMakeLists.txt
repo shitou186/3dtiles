@@ -145,6 +145,102 @@ target_link_libraries(_3dtile PRIVATE unofficial::sqlite3::sqlite3)
 find_package(GeographicLib CONFIG REQUIRED)
 target_link_libraries(_3dtile PRIVATE ${GeographicLib_LIBRARIES})
 
+# Coordinate-system regression tests are opt-in so Cargo's normal production
+# build does not compile an extra executable. Enable with
+# -DBUILD_COORDINATE_TESTS=ON when validating coordinate conversion changes.
+option(BUILD_COORDINATE_TESTS "Build coordinate-system regression tests" OFF)
+if(BUILD_COORDINATE_TESTS)
+    enable_testing()
+    # Build a focused executable instead of linking the full _3dtile archive.
+    # The full archive pulls OSG plugin link names that Cargo resolves later in
+    # its own link step, which would make this standalone CTest target fail
+    # before any coordinate assertion can run.
+    add_executable(test_coordinate_system
+        tests/test_coordinate_system.cpp
+        src/coordinate_system.cpp
+        src/coordinate_transformer.cpp
+        src/GeoidHeight.cpp
+    )
+    target_include_directories(test_coordinate_system PRIVATE src)
+    target_link_libraries(test_coordinate_system PRIVATE
+        GDAL::GDAL
+        glm::glm-header-only
+        ${GeographicLib_LIBRARIES}
+    )
+
+    # The existing test suite uses assert(). Keep assertions active even when
+    # the surrounding project is configured as Release with NDEBUG enabled.
+    if(MSVC)
+        target_compile_options(test_coordinate_system PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_coordinate_system PRIVATE -UNDEBUG)
+    endif()
+
+    # Run the complete coordinate suite. The former axis-conversion failure was
+    # caused by GLM column-major matrices being written in the opposite order
+    # and is now covered by the same executable.
+    add_test(
+        NAME coordinate_system_regression
+        COMMAND test_coordinate_system
+    )
+endif()
+
+# Mesh-processor regression tests are also opt-in.  Keeping them separate from
+# the coordinate tests makes it possible to validate texture/mesh changes
+# without changing Cargo's normal production build graph.
+option(BUILD_MESH_PROCESSOR_TESTS "Build mesh-processor regression tests" OFF)
+if(BUILD_MESH_PROCESSOR_TESTS)
+    enable_testing()
+    find_package(OpenGL REQUIRED)
+    # Compile only the unit under test. Linking the complete archive would pull
+    # every importer into this focused test and make a one-file regression test
+    # unnecessarily slow and sensitive to unrelated converter code.
+    add_executable(test_mesh_processor
+        tests/test_mesh_processor.cpp
+        tests/stb_image_write_impl.cpp
+        src/mesh_processor.cpp
+    )
+    target_include_directories(test_mesh_processor PRIVATE
+        src
+        ${OSG_INCLUDE_DIR}
+        ${Stb_INCLUDE_DIR}
+    )
+    target_link_libraries(test_mesh_processor PRIVATE
+        ${OSG_LIBRARIES}
+        ${OPENTHREADS_LIBRARY}
+        OpenGL::GL
+        basisu::basisu_encoder
+        draco::draco
+        meshoptimizer::meshoptimizer
+    )
+
+    # Assertions are the test oracle in this focused executable.
+    if(MSVC)
+        target_compile_options(test_mesh_processor PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_mesh_processor PRIVATE -UNDEBUG)
+    endif()
+
+    add_test(NAME mesh_processor_regression COMMAND test_mesh_processor)
+
+    # These utility tests intentionally avoid OSG/tinygltf so path naming and
+    # binary-header rules can be checked quickly and deterministically.
+    add_executable(test_osgb_conversion_utils
+        tests/test_osgb_conversion_utils.cpp
+        src/osgb_conversion_utils.cpp
+    )
+    target_include_directories(test_osgb_conversion_utils PRIVATE
+        src
+        ${TINYGLTF_INCLUDE_DIRS}
+    )
+    if(MSVC)
+        target_compile_options(test_osgb_conversion_utils PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_osgb_conversion_utils PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME osgb_conversion_utils_regression COMMAND test_osgb_conversion_utils)
+endif()
+
 
 install(TARGETS _3dtile DESTINATION lib)
 install(TARGETS ufbx DESTINATION lib)

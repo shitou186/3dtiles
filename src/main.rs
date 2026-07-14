@@ -14,10 +14,11 @@ mod common;
 mod fbx;
 pub mod fun_c;
 mod osgb;
+mod osgb_utils;
 mod shape;
 
 use chrono::prelude::*;
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 use log::LevelFilter;
 use serde::Deserialize;
 use std::io::Write;
@@ -69,6 +70,109 @@ fn setup_osg_environment() {
     }
 }
 
+/// Parse and validate `--error-scale` before any filesystem or conversion work
+/// starts. The same domain rule is also enforced at the Rust/C++ boundary for
+/// values coming from the JSON config, which is an independent input source.
+fn parse_error_scale(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| format!("error-scale must be a number, got {value}"))?;
+    osgb_utils::validate_error_scale(parsed)?;
+    Ok(parsed)
+}
+
+/// Resolve the effective value without assigning a Clap default. Keeping the
+/// CLI value optional is intentional: a parser-level default would look like
+/// an explicit CLI value and incorrectly prevent the JSON config from winning.
+fn resolve_error_scale(
+    cli_value: Option<f64>,
+    config: &serde_json::Value,
+) -> Result<f64, String> {
+    // Validate the config's type even when an explicit CLI value wins. A
+    // malformed config must never be accepted merely because it is overridden.
+    let config_value = config
+        .get("error_scale")
+        .map(|value| {
+            value
+                .as_f64()
+                .ok_or_else(|| "error_scale must be a number".to_string())
+        })
+        .transpose()?;
+    let value = cli_value.or(config_value).unwrap_or(1.5);
+    osgb_utils::validate_error_scale(value)?;
+    Ok(value)
+}
+
+fn parse_osgb_config(config: &str) -> Result<serde_json::Value, String> {
+    if config.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(config)
+        .map_err(|error| format!("invalid OSGB config JSON: {error}"))
+}
+
+fn resolve_existing_input(input: &str) -> Result<String, String> {
+    let path = std::path::Path::new(input);
+    if !path.exists() {
+        return Err(format!("{input} does not exist"));
+    }
+    let absolute = path
+        .canonicalize()
+        .map_err(|error| format!("failed to canonicalize input {input}: {error}"))?;
+    absolute
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("input path is not valid UTF-8: {input}"))
+}
+
+/// Keep OSGB-only arguments in one command fragment so their parser behavior
+/// can be tested without starting the native OSG/GDAL conversion pipeline.
+fn add_osgb_options(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("skip-missing")
+                .long("skip-missing")
+                .help("Skip missing PagedLOD child files instead of failing (OSGB only)")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("error-scale")
+                .long("error-scale")
+                .help("Set the parent geometric-error scale (OSGB only; config/default: 1.5)")
+                .value_parser(parse_error_scale)
+                .num_args(1),
+        )
+}
+
+/// Reject options that would otherwise be silently ignored by non-OSGB
+/// converters. Returning a CLI error is safer than logging a misleading
+/// "enabled" message for an option that has no effect.
+fn validate_osgb_options(matches: &ArgMatches) -> Result<(), String> {
+    let format = matches
+        .get_one::<String>("format")
+        .expect("format is required");
+    if format == "osgb" {
+        return Ok(());
+    }
+
+    let mut invalid_options = Vec::new();
+    if matches.get_flag("skip-missing") {
+        invalid_options.push("--skip-missing");
+    }
+    if matches.get_one::<f64>("error-scale").is_some() {
+        invalid_options.push("--error-scale");
+    }
+
+    if invalid_options.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is only valid with --format osgb",
+            invalid_options.join(" and ")
+        ))
+    }
+}
+
 fn main() {
     use std::env;
 
@@ -94,7 +198,7 @@ fn main() {
         .filter(None, LevelFilter::Info)
         .init();
     //env_logger::init();
-    let matches = Command::new("Make 3dtile program")
+    let matches = add_osgb_options(Command::new("Make 3dtile program")
         .version("1.0")
         .author("fanvanzh <fanvanzh@sina.com>")
         .about("a very fast 3dtile tool")
@@ -138,6 +242,7 @@ fn main() {
     \"offset\": 0,
     \"max_lvl\" : 20,
     \"pbr\" : false,
+    \"error_scale\" : 1.5
 }",
                 )
                 .num_args(1),
@@ -164,13 +269,13 @@ fn main() {
         .arg(
             Arg::new("enable-simplify")
                 .long("enable-simplify")
-                .help("Enable mesh simplification")
+                .help("Enable triangle-list mesh simplification; unsupported primitive modes are kept unchanged")
                 .action(ArgAction::SetTrue),
         )
         .arg(
             Arg::new("enable-texture-compress")
                 .long("enable-texture-compress")
-                .help("Enable texture compression (KTX2)")
+                .help("Try KTX2 texture compression; fall back to PNG/JPEG when Basis Universal fails")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -216,7 +321,12 @@ fn main() {
             .help("Set the path to geoid data files (egm96-5.pgm, etc.). Default: GEOGRAPHICLIB_GEOID_PATH env or /usr/local/share/GeographicLib/geoids")
             .num_args(1),
         )
+        )
         .get_matches();
+
+    if let Err(message) = validate_osgb_options(&matches) {
+        clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, message).exit();
+    }
 
     let input = matches
         .get_one::<String>("input")
@@ -256,6 +366,10 @@ fn main() {
         .get_one::<String>("geoid-path")
         .map(|s| s.as_str())
         .unwrap_or("");
+    // Keep this as Option so an explicit CLI value can take precedence over the
+    // config file. Validation is repeated at the Rust/C++ boundary because the
+    // config file is another independent input source.
+    let error_scale = matches.get_one::<f64>("error-scale").copied();
 
     // Parse feature flags
     let enable_draco = matches.get_flag("enable-draco");
@@ -263,6 +377,7 @@ fn main() {
     let enable_texture_compress = matches.get_flag("enable-texture-compress");
     let enable_lod = matches.get_flag("enable-lod");
     let enable_unlit = matches.get_flag("enable-unlit");
+    let skip_missing = matches.get_flag("skip-missing");
 
     if matches.get_flag("verbose") {
         info!("set program versose on");
@@ -271,13 +386,16 @@ fn main() {
         info!("Draco compression enabled");
     }
     if enable_simplify {
-        info!("Mesh simplification enabled");
+        info!("Triangle-list mesh simplification enabled");
     }
     if enable_texture_compress {
-        info!("Texture compression (KTX2) enabled");
+        info!("KTX2 texture compression requested (PNG/JPEG fallback enabled)");
     }
     if enable_lod {
         info!("LOD (Level of Detail) enabled with default configuration [1.0, 0.5, 0.25]");
+    }
+    if skip_missing {
+        info!("Skip missing PagedLOD files enabled");
     }
 
     // Initialize geoid calculator if geoid model is specified
@@ -291,19 +409,34 @@ fn main() {
         }
     }
 
-    let in_path = std::path::Path::new(input);
-    if !in_path.exists() {
-        error!("{} does not exists.", input);
-        return;
-    }
-    // Canonicalize path to ensure absolute paths for C++ loader
-    let abs_input_buf = in_path.canonicalize().unwrap_or(in_path.to_path_buf());
-    let input = abs_input_buf.to_str().unwrap();
+    // Resolve input through a Result-returning path so command-line dispatch
+    // cannot accidentally log a fatal validation error and still exit 0.
+    let input_buf = match resolve_existing_input(input) {
+        Ok(path) => path,
+        Err(message) => {
+            error!("{}", message);
+            std::process::exit(1);
+        }
+    };
+    let input = input_buf.as_str();
 
     match format {
         "osgb" => {
             // osgb默认开启material_unlit
-            convert_osgb(input, output, tile_config, enable_simplify, enable_texture_compress, enable_draco, true);
+            if let Err(message) = convert_osgb(
+                input,
+                output,
+                tile_config,
+                enable_simplify,
+                enable_texture_compress,
+                enable_draco,
+                true,
+                skip_missing,
+                error_scale,
+            ) {
+                error!("{}", message);
+                std::process::exit(1);
+            }
         }
         "shape" => {
             convert_shapefile(
@@ -490,8 +623,17 @@ struct ModelMetadata {
     pub SRSOrigin: String,
 }
 
-fn convert_osgb(src: &str, dest: &str, config: &str, enable_simplify: bool, enable_texture_compress: bool, enable_draco: bool, enable_unlit: bool) {
-    use serde_json::Value;
+fn convert_osgb(
+    src: &str,
+    dest: &str,
+    config: &str,
+    enable_simplify: bool,
+    enable_texture_compress: bool,
+    enable_draco: bool,
+    enable_unlit: bool,
+    skip_missing: bool,
+    cli_error_scale: Option<f64>,
+) -> Result<(), String> {
     use std::fs::File;
     use std::io::prelude::*;
     use std::time;
@@ -579,7 +721,7 @@ fn convert_osgb(src: &str, dest: &str, config: &str, enable_simplify: bool, enab
                                                     let proj_c_str = CString::new(proj_lib).unwrap();
                                                     let proj_ptr = proj_c_str.as_ptr();
                                                     if !osgb::enu_init(center_x, center_y, origin_enu.as_mut_ptr(), gdal_ptr, proj_ptr) {
-                                                        error!("enu_init failed!");
+                                                        return Err("enu_init failed".to_string());
                                                     }
                                                 }
 
@@ -608,12 +750,8 @@ fn convert_osgb(src: &str, dest: &str, config: &str, enable_simplify: bool, enab
                             } else if v[0] == "EPSG" {
                                 // call gdal to convert
                                 if let Ok(srs) = v[1].parse::<i32>() {
-                                    let mut pt: Vec<f64> = metadata
-                                        .SRSOrigin
-                                        .split(",")
-                                        .map(|v| v.parse().unwrap())
-                                        .collect();
-                                    if pt.len() >= 2 {
+                                    match osgb_utils::parse_source_origin(&metadata.SRSOrigin) {
+                                        Ok(mut pt) => {
                                         let gdal_data: String = {
                                             use std::path::Path;
                                             let exe_dir = ::std::env::current_exe().unwrap();
@@ -651,11 +789,11 @@ fn convert_osgb(src: &str, dest: &str, config: &str, enable_simplify: bool, enab
                                                 origin_height = Some(geo_origin_height);
                                                 info!("epsg: x->{}, y->{}, h={} (geoid-corrected from original h={})", pt[0], pt[1], geo_origin_height, pt[2]);
                                             } else {
-                                                error!("epsg convert failed!");
+                                                return Err("EPSG origin conversion failed".to_string());
                                             }
                                         }
-                                    } else {
-                                        error!("epsg point is not enough");
+                                        }
+                                        Err(message) => return Err(message),
                                     }
                                 } else {
                                     error!("parse EPSG failed");
@@ -667,12 +805,8 @@ fn convert_osgb(src: &str, dest: &str, config: &str, enable_simplify: bool, enab
                         } else {
                             // error!("SRS content error");
                             // treat as wkt
-                            let mut pt: Vec<f64> = metadata
-                                .SRSOrigin
-                                .split(",")
-                                .map(|v| v.parse().unwrap())
-                                .collect();
-                            if pt.len() >= 2 {
+                            match osgb_utils::parse_source_origin(&metadata.SRSOrigin) {
+                                Ok(mut pt) => {
                                 let gdal_data: String = {
                                     use std::path::Path;
                                     let exe_dir = ::std::env::current_exe().unwrap();
@@ -695,11 +829,18 @@ fn convert_osgb(src: &str, dest: &str, config: &str, enable_simplify: bool, enab
                                     if osgb::wkt_convert(wkt_ptr, pt.as_mut_ptr(), ptr) {
                                         center_x = pt[0];
                                         center_y = pt[1];
-                                        info!("wkt: x->{}, y->{}", pt[0], pt[1]);
+                                        let geo_origin_height = osgb::get_geo_origin_height();
+                                        origin_height = Some(geo_origin_height);
+                                        info!(
+                                            "wkt: x->{}, y->{}, h={}",
+                                            pt[0], pt[1], geo_origin_height
+                                        );
                                     } else {
-                                        error!("wkt convert failed!");
+                                        return Err("WKT origin conversion failed".to_string());
                                     }
                                 }
+                                }
+                                Err(message) => return Err(message),
                             }
                         }
                     }
@@ -716,7 +857,8 @@ fn convert_osgb(src: &str, dest: &str, config: &str, enable_simplify: bool, enab
     } else {
         error!("{} is missing", metadata_file.display());
     }
-    if let Ok(v) = serde_json::from_str::<Value>(config) {
+    let v = parse_osgb_config(config)?;
+    if !v.is_null() {
         if let Some(x) = v["x"].as_f64() {
             center_x = x;
         }
@@ -729,23 +871,26 @@ fn convert_osgb(src: &str, dest: &str, config: &str, enable_simplify: bool, enab
         if let Some(lvl) = v["max_lvl"].as_i64() {
             max_lvl = Some(lvl as i32);
         }
-    } else if config.len() > 0 {
-        error!("config error --> {}", config);
     }
+    let error_scale = resolve_error_scale(cli_error_scale, &v)?;
+    // Log the resolved value here, after config merging, so diagnostics record
+    // the value that is actually passed across the Rust/C++ boundary.
+    info!(
+        "OSGB options: skip_missing={}, error_scale={}",
+        skip_missing, error_scale
+    );
     let tick = time::SystemTime::now();
-    if let Err(e) = osgb::osgb_batch_convert(
+    let conversion_result = osgb::osgb_batch_convert(
         &dir, &dir_dest, max_lvl,
         center_x, center_y, trans_region,
-        enu_offset, origin_height, enable_texture_compress, enable_simplify, enable_draco, enable_unlit)
-    {
-        error!("{}", e);
-        unsafe { fun_c::cleanup_global_resources(); }
-        return;
-    }
+        enu_offset, origin_height, enable_texture_compress, enable_simplify, enable_draco, enable_unlit, skip_missing, error_scale)
+        .map_err(|error| error.to_string());
+    unsafe { fun_c::cleanup_global_resources(); }
+    conversion_result?;
     let elap_sec = tick.elapsed().unwrap();
     let tick_num = elap_sec.as_secs() as f64 + elap_sec.subsec_nanos() as f64 * 1e-9;
     info!("task over, cost {:.2} s.", tick_num);
-    unsafe { fun_c::cleanup_global_resources(); }
+    Ok(())
 }
 
 fn convert_shapefile(
@@ -776,5 +921,134 @@ fn convert_shapefile(
         let elap_sec = tick.elapsed().unwrap();
         let tick_num = elap_sec.as_secs() as f64 + elap_sec.subsec_nanos() as f64 * 1e-9;
         info!("task over, cost {:.2} s.", tick_num);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::{
+        add_osgb_options, parse_osgb_config, resolve_error_scale,
+        resolve_existing_input, validate_osgb_options,
+    };
+    use clap::error::ErrorKind;
+    use clap::{Arg, ArgMatches, Command};
+
+    fn try_parse_cli_from(args: Vec<&str>) -> Result<ArgMatches, clap::Error> {
+        let matches = add_osgb_options(
+            Command::new("3dtile")
+                .arg(Arg::new("input").long("input").required(true))
+                .arg(Arg::new("output").long("output").required(true))
+                .arg(
+                    Arg::new("format")
+                        .long("format")
+                        .required(true)
+                        .value_parser(["osgb", "shape", "gltf", "b3dm", "fbx"]),
+                ),
+        )
+        .try_get_matches_from(args)?;
+
+        validate_osgb_options(&matches)
+            .map_err(|message| clap::Error::raw(ErrorKind::ArgumentConflict, message))?;
+        Ok(matches)
+    }
+
+    fn base_args(format: &str) -> Vec<&str> {
+        vec![
+            "3dtile",
+            "--input",
+            "input",
+            "--output",
+            "output",
+            "--format",
+            format,
+        ]
+    }
+
+    #[test]
+    fn parses_osgb_specific_options() {
+        let mut args = base_args("osgb");
+        args.extend(["--skip-missing", "--error-scale", "1.5"]);
+
+        let matches = try_parse_cli_from(args).unwrap();
+
+        assert!(matches.get_flag("skip-missing"));
+        assert_eq!(matches.get_one::<f64>("error-scale"), Some(&1.5));
+    }
+
+    #[test]
+    fn rejects_error_scale_below_one_during_cli_parsing() {
+        let mut args = base_args("osgb");
+        args.extend(["--error-scale", "0.5"]);
+
+        let error = try_parse_cli_from(args).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        assert!(error.to_string().contains("greater than or equal to 1.0"));
+    }
+
+    #[test]
+    fn rejects_non_finite_error_scale_during_cli_parsing() {
+        for value in ["NaN", "inf"] {
+            let mut args = base_args("osgb");
+            args.extend(["--error-scale", value]);
+
+            let error = try_parse_cli_from(args).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            assert!(error.to_string().contains("finite number"));
+        }
+    }
+
+    #[test]
+    fn rejects_osgb_specific_options_for_other_formats() {
+        for option in ["--skip-missing", "--error-scale"] {
+            let mut args = base_args("fbx");
+            args.push(option);
+            if option == "--error-scale" {
+                args.push("1.5");
+            }
+
+            let error = try_parse_cli_from(args).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            assert!(error.to_string().contains("only valid with --format osgb"));
+        }
+    }
+
+    #[test]
+    fn resolves_error_scale_with_cli_then_config_then_default_precedence() {
+        let config = serde_json::json!({ "error_scale": 2.0 });
+
+        assert_eq!(resolve_error_scale(Some(3.0), &config).unwrap(), 3.0);
+        assert_eq!(resolve_error_scale(None, &config).unwrap(), 2.0);
+        assert_eq!(
+            resolve_error_scale(None, &serde_json::json!({})).unwrap(),
+            1.5
+        );
+    }
+
+    #[test]
+    fn rejects_non_numeric_config_error_scale() {
+        let config = serde_json::json!({ "error_scale": "large" });
+        let error = resolve_error_scale(None, &config).unwrap_err();
+        assert!(error.contains("error_scale must be a number"));
+        let overridden_error = resolve_error_scale(Some(2.0), &config).unwrap_err();
+        assert!(overridden_error.contains("error_scale must be a number"));
+    }
+
+    #[test]
+    fn rejects_malformed_osgb_config() {
+        let error = parse_osgb_config("{not-json").unwrap_err();
+        assert!(error.contains("invalid OSGB config JSON"));
+    }
+
+    #[test]
+    fn missing_input_path_is_a_dispatch_error() {
+        let missing = format!(
+            "/tmp/3dtiles-definitely-missing-input-{}",
+            std::process::id()
+        );
+        let error = resolve_existing_input(&missing).unwrap_err();
+        assert!(error.contains("does not exist"));
     }
 }

@@ -149,7 +149,7 @@ pub fn shape_batch_convert(
 
             // Draco and Simplification settings
             draco_compression_params: DracoCompressionParams {
-                position_quantization_bits: 11,
+                position_quantization_bits: 14,
                 normal_quantization_bits: 10,
                 tex_coord_quantization_bits: 12,
                 generic_quantization_bits: 8,

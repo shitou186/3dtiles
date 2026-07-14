@@ -30,7 +30,9 @@ struct SimplificationParams {
 
 // Structure to hold Draco compression parameters
 struct DracoCompressionParams {
-    int position_quantization_bits = 11;  // Quantization bits for position (10-16)
+    // 14 bits is intentional: 11-bit position quantization produced visible
+    // cracks and broken surfaces on large meshes after Draco decoding.
+    int position_quantization_bits = 14;  // Quantization bits for position (10-16)
     int normal_quantization_bits = 10;    // Quantization bits for normals (8-16)
     int tex_coord_quantization_bits = 12; // Quantization bits for texture coordinates (8-16)
     int generic_quantization_bits = 8;    // Quantization bits for other attributes (8-16)
@@ -38,12 +40,15 @@ struct DracoCompressionParams {
 };
 
 // Function to compress image data to KTX2 using Basis Universal
+bool IsValidKtx2Data(const std::vector<unsigned char>& data);
+
 bool compress_to_ktx2(const std::vector<unsigned char>& rgba_data, int width, int height,
                       std::vector<unsigned char>& ktx2_data);
 
-// Function to optimize and simplify mesh data using meshoptimizer
-// Input: vertices, indices, and optimization parameters
-// Output: optimized vertices and simplified indices
+// Simplify a validated triangle-list index buffer using meshoptimizer.
+// The vertex and source-index arrays are intentionally not remapped or compacted:
+// OSG geometries may share them across multiple primitive sets. Only the output
+// index vector and count are changed on success.
 bool optimize_and_simplify_mesh(
     std::vector<VertexData>& vertices,
     size_t& vertex_count,
@@ -53,7 +58,8 @@ bool optimize_and_simplify_mesh(
     size_t& simplified_index_count,
     const SimplificationParams& params);
 
-// Function to simplify mesh geometry using meshoptimizer
+// Simplify every GL_TRIANGLES primitive set transactionally. Unsupported or
+// invalid input returns false without partially mutating the geometry.
 bool simplify_mesh_geometry(osg::Geometry* geometry, const SimplificationParams& params);
 
 // Function to compress mesh geometry using Draco
@@ -64,7 +70,9 @@ bool compress_mesh_geometry(osg::Geometry* geometry, const DracoCompressionParam
                            int* out_texcoord_att_id = nullptr, int* out_batchid_att_id = nullptr,
                            const std::vector<float>* batchIds = nullptr);
 
-// Function to process textures (KTX2 compression)
+// Encode the first texture image. When compression is requested, KTX2 is tried
+// first; a failure falls back to PNG for alpha images or JPEG for RGB images.
+// mime_type always describes the actual bytes returned in image_data.
 bool process_texture(osg::Texture* tex, std::vector<unsigned char>& image_data, std::string& mime_type, bool enable_texture_compress = false);
 
 #endif // MESH_PROCESSOR_H

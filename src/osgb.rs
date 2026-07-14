@@ -11,6 +11,9 @@ use std::error::Error;
 use std::path::Path;
 
 use crate::common::str_to_vec_c;
+use crate::osgb_utils::{
+    decode_json_bytes, path_to_utf8, relative_tileset_uri, validate_error_scale,
+};
 
 extern "C" {
 
@@ -26,6 +29,8 @@ extern "C" {
         enable_meshopt: bool,
         enable_draco: bool,
         enable_unlit: bool,
+        skip_missing: bool,
+        error_scale: f64,
     ) -> *mut libc::c_void;
 
     pub fn osgb2glb(name_in: *const u8, name_out: *const u8) -> bool;
@@ -59,6 +64,7 @@ struct TileResult {
     json: String,
     path: String,
     box_v: Vec<f64>,
+    error: Option<String>,
 }
 
 struct OsgbInfo {
@@ -80,10 +86,14 @@ pub fn osgb_batch_convert(
     enable_meshopt: bool,
     enable_draco_compress: bool,
     enable_unlit: bool,
+    skip_missing: bool,
+    error_scale: f64,
 ) -> Result<(), Box<dyn Error>> {
     use std::fs::File;
     use std::io::prelude::*;
     use std::sync::mpsc::channel;
+
+    validate_error_scale(error_scale)?;
 
     let path = dir.join("Data");
     if !path.exists() || !path.is_dir() {
@@ -99,21 +109,52 @@ pub fn osgb_batch_convert(
         let path_tile = entry.path();
         if path_tile.is_dir() {
             // if Tile_xx_xx.osgb
-            let stem = path_tile.file_stem().unwrap().to_str().unwrap();
+            let stem = path_tile
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .ok_or_else(|| {
+                    format!(
+                        "OSGB tile directory has no valid UTF-8 file stem: {}",
+                        path_tile.display()
+                    )
+                })?;
             let osgb = path_tile.join(stem).with_extension("osgb");
-            if osgb.exists() && !osgb.is_dir() {
-                // convert this path
-                task_count += 1;
-                //let in_buf = str_to_vec_c(osgb.to_str().unwrap());
-                let out_dir = dir_dest.join("Data").join(stem);
-                fs::create_dir_all(&out_dir)?;
-                osgb_dir_pair.push(OsgbInfo {
-                    in_dir: osgb.to_string_lossy().into(),
-                    out_dir: out_dir.to_string_lossy().into(),
-                    sender: sender.clone(),
-                });
-            } else {
-                error!("dir error: {}", osgb.display());
+            match fs::metadata(&osgb) {
+                Ok(metadata) if metadata.is_file() => {
+                    task_count += 1;
+                    let out_dir = dir_dest.join("Data").join(stem);
+                    fs::create_dir_all(&out_dir)?;
+                    osgb_dir_pair.push(OsgbInfo {
+                        in_dir: path_to_utf8(&osgb, "OSGB input path")?.to_owned(),
+                        out_dir: path_to_utf8(&out_dir, "OSGB output path")?.to_owned(),
+                        sender: sender.clone(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if skip_missing {
+                        warn!("skipping missing top-level OSGB file: {}", osgb.display());
+                    } else {
+                        return Err(format!(
+                            "required top-level OSGB file is missing: {}",
+                            osgb.display()
+                        )
+                        .into());
+                    }
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "top-level OSGB path is not a regular file: {}",
+                        osgb.display()
+                    )
+                    .into());
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "failed to inspect top-level OSGB file {}: {error}",
+                        osgb.display()
+                    )
+                    .into());
+                }
             }
         }
     }
@@ -142,9 +183,24 @@ pub fn osgb_batch_convert(
                 enable_meshopt,
                 enable_draco_compress,
                 enable_unlit,
+                skip_missing,
+                error_scale,
             );
-            if out_ptr.is_null() {
-                error!("failed: {}", info.in_dir);
+            let (json, conversion_error) = if out_ptr.is_null() {
+                let message = format!("failed: {}", info.in_dir);
+                error!("{}", message);
+                (String::new(), Some(message))
+            } else if json_len <= 0 {
+                // A non-null allocation with a non-positive length is an invalid
+                // FFI result. Free it before reporting the contract violation.
+                libc::free(out_ptr);
+                (
+                    String::new(),
+                    Some(format!(
+                        "C++ returned invalid tileset JSON length {} for {}",
+                        json_len, info.in_dir
+                    )),
+                )
             } else {
                 json_buf.resize(json_len as usize, 0);
                 libc::memcpy(
@@ -153,11 +209,16 @@ pub fn osgb_batch_convert(
                     json_len as usize,
                 );
                 libc::free(out_ptr);
-            }
+                match decode_json_bytes(json_buf, &info.in_dir) {
+                    Ok(json) => (json, None),
+                    Err(message) => (String::new(), Some(message)),
+                }
+            };
             let t = TileResult {
                 path: info.out_dir.into(),
-                json: String::from_utf8(json_buf).unwrap(),
+                json,
                 box_v: root_box,
+                error: conversion_error,
             };
             info.sender.send(t).unwrap();
         })
@@ -165,13 +226,28 @@ pub fn osgb_batch_convert(
 
     // merge and root
     let mut tile_array = vec![];
+    let mut first_conversion_error = None;
     for _ in 0..task_count {
-        if let Ok(t) = receiver.recv() {
-            if !t.json.is_empty() {
-                tile_array.push(t);
-            }
+        let t = receiver
+            .recv()
+            .map_err(|error| format!("OSGB worker result channel closed unexpectedly: {error}"))?;
+        if first_conversion_error.is_none() {
+            first_conversion_error = t.error.clone();
+        }
+        if t.error.is_none() && !t.json.is_empty() {
+            tile_array.push(t);
         }
     }
+    if let Some(message) = first_conversion_error {
+        return Err(message.into());
+    }
+    if tile_array.is_empty() {
+        return Err("no OSGB tiles were converted".into());
+    }
+    // Rayon workers finish in nondeterministic order. Sorting makes the root
+    // children array and resulting tileset.json reproducible across runs.
+    tile_array.sort_by(|left, right| left.path.cmp(&right.path));
+
     let mut root_box = vec![-1.0E+38f64, -1.0E+38, -1.0E+38, 1.0E+38, 1.0E+38, 1.0E+38];
     let mut root_geometric_error = 0.0;
     for x in tile_array.iter() {
@@ -185,11 +261,14 @@ pub fn osgb_batch_convert(
                 root_box[i] = x.box_v[i]
             }
         }
-        let json_val: serde_json::Value = serde_json::from_str(&x.json).unwrap();
-        if let Some(ge) = json_val["geometricError"].as_f64() {
-            if ge > root_geometric_error {
-                root_geometric_error = ge;
-            }
+        let json_val: serde_json::Value = serde_json::from_str(&x.json).map_err(|error| {
+            format!("invalid tileset JSON returned for {}: {error}", x.path)
+        })?;
+        let ge = json_val["geometricError"].as_f64().ok_or_else(|| {
+            format!("tileset JSON for {} has no numeric geometricError", x.path)
+        })?;
+        if ge > root_geometric_error {
+            root_geometric_error = ge;
         }
     }
 
@@ -220,25 +299,31 @@ pub fn osgb_batch_convert(
                 "version": "1.0",
                 "gltfUpAxis": "Z"
             },
-            "geometricError": root_geometric_error * 2.0,
+            "geometricError": root_geometric_error,
             "root" : {
                 "transform" : trans_vec,
                 "boundingVolume" : {
                     "box": box_to_tileset_box(&root_box)
                 },
-                "geometricError": root_geometric_error * 2.0,
+                "geometricError": root_geometric_error,
                 "refine": "REPLACE",
                 "children": []
             }
         }
     );
 
-    let out_dir: String = dir_dest.to_string_lossy().into();
     for x in tile_array {
         let path = x.path;
-        let json_val: serde_json::Value = serde_json::from_str(&x.json).unwrap();
-        let tile_box = json_val["boundingVolume"]["box"].as_array().unwrap();
-        let tile_geometric_error = json_val["geometricError"].as_f64().unwrap_or(1000.0);
+        let json_val: serde_json::Value = serde_json::from_str(&x.json).map_err(|error| {
+            format!("invalid tileset JSON returned for {path}: {error}")
+        })?;
+        let tile_box = json_val["boundingVolume"]["box"]
+            .as_array()
+            .ok_or_else(|| format!("tileset JSON for {path} has no boundingVolume.box"))?;
+        let tile_geometric_error = json_val["geometricError"]
+            .as_f64()
+            .ok_or_else(|| format!("tileset JSON for {path} has no numeric geometricError"))?;
+        let tile_uri = relative_tileset_uri(Path::new(&path), dir_dest)?;
         let tile_object = json!(
             {
                 "boundingVolume": {
@@ -246,13 +331,13 @@ pub fn osgb_batch_convert(
                 },
                 "geometricError": tile_geometric_error,
                 "content": {
-                    "uri" : format!("{}/tileset.json", path.replace(&out_dir,"./").replace("\\","/"))
+                    "uri" : tile_uri
                 }
             }
         );
         root_json["root"]["children"]
             .as_array_mut()
-            .unwrap()
+            .ok_or("internal root tileset children field is not an array")?
             .push(tile_object);
         let sub_tile = json!({
             "asset": {
@@ -263,13 +348,13 @@ pub fn osgb_batch_convert(
             "root": json_val
         }
         );
-        let out_file = path.clone() + "/tileset.json";
+        let out_file = Path::new(&path).join("tileset.json");
         let mut f = File::create(out_file)?;
-        f.write_all(serde_json::to_string_pretty(&sub_tile).unwrap().as_bytes())?;
+        f.write_all(serde_json::to_string_pretty(&sub_tile)?.as_bytes())?;
     }
     let path_json = dir_dest.join("tileset.json");
     let mut f = File::create(path_json)?;
-    f.write_all(serde_json::to_string_pretty(&root_json).unwrap().as_bytes())?;
+    f.write_all(serde_json::to_string_pretty(&root_json)?.as_bytes())?;
     Ok(())
 }
 
@@ -303,3 +388,50 @@ fn box_to_tileset_box(box_v: &Vec<f64>) -> Vec<f64> {
     box_new
 }
 
+#[cfg(test)]
+mod tests {
+    use super::osgb_batch_convert;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn missing_top_level_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "3dtiles-missing-top-level-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("Data/Tile_0")).unwrap();
+        let output = root.join("output");
+        (root, output)
+    }
+
+    fn run_missing_fixture(
+        input: &std::path::Path,
+        output: &std::path::Path,
+        skip_missing: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        osgb_batch_convert(
+            input, output, None, 0.0, 0.0, None, None, None,
+            false, false, false, true, skip_missing, 1.5,
+        )
+    }
+
+    #[test]
+    fn strict_mode_rejects_missing_top_level_osgb() {
+        let (input, output) = missing_top_level_fixture();
+        let error = run_missing_fixture(&input, &output, false).unwrap_err();
+        assert!(error.to_string().contains("required top-level OSGB file is missing"));
+        fs::remove_dir_all(input).unwrap();
+    }
+
+    #[test]
+    fn skip_missing_omits_top_level_file_but_rejects_empty_batch() {
+        let (input, output) = missing_top_level_fixture();
+        let error = run_missing_fixture(&input, &output, true).unwrap_err();
+        assert!(error.to_string().contains("no OSGB tiles were converted"));
+        fs::remove_dir_all(input).unwrap();
+    }
+}

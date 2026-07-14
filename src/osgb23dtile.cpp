@@ -13,8 +13,12 @@
 #include <string>
 #include <cstring>
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <limits>
+#include <filesystem>
+#include <mutex>
+#include <system_error>
 
 // Add Basis Universal includes for KTX2 compression
 #include <basisu/encoder/basisu_comp.h>
@@ -135,6 +139,7 @@ struct osg_tree {
     TileBox bbox;
     double geometricError;
     std::string file_name;
+    std::string b3dm_name;
     std::vector<osg_tree> sub_nodes;
     // When the node contains PagedLOD and Other nodes, create a new group node
     int type; // 0: group, 1: PagedLOD nodes (default), 2: Other nodes;
@@ -143,11 +148,12 @@ struct osg_tree {
 class InfoVisitor : public osg::NodeVisitor
 {
     std::string path;
+    bool skip_missing;
 public:
     bool coordinate_conversion_failed = false;
-    InfoVisitor(std::string _path, bool loadAllType = false)
+    InfoVisitor(std::string _path, bool loadAllType = false, bool skipMissing = false)
     :osg::NodeVisitor(TRAVERSE_ALL_CHILDREN)
-    , path(_path), is_loadAllType(loadAllType), is_pagedlod(loadAllType)
+    , path(_path), skip_missing(skipMissing), is_loadAllType(loadAllType), is_pagedlod(loadAllType)
     {}
 
     ~InfoVisitor() {
@@ -271,6 +277,27 @@ public:
         for (size_t i = 1; i < n; i++)
         {
             std::string file_name = path + "/" + node.getFileName(i);
+            std::error_code file_error;
+            const bool exists = std::filesystem::exists(file_name, file_error);
+            if (file_error) {
+                // Permission and I/O errors are not "missing file" cases and
+                // must never be hidden by --skip-missing.
+                LOG_E("Failed to inspect PagedLOD file %s: %s",
+                      file_name.c_str(), file_error.message().c_str());
+                missing_sub_node_names.push_back(file_name);
+                continue;
+            }
+            if (!exists) {
+                if (skip_missing) {
+                    LOG_W("Skipping missing PagedLOD file: %s", file_name.c_str());
+                    continue;
+                }
+                // Strict mode records the missing dependency so tree building
+                // can fail explicitly after the visitor finishes.  Throwing
+                // from an OSG visitor would make cleanup and FFI handling harder.
+                missing_sub_node_names.push_back(file_name);
+                continue;
+            }
             sub_node_names.push_back(file_name);
         }
         if (!is_loadAllType) is_pagedlod = true;
@@ -284,6 +311,7 @@ public:
     std::set<osg::Texture*> texture_array;
     std::map<osg::Geometry*, osg::Texture*> texture_map;
     std::vector<std::string> sub_node_names;
+    std::vector<std::string> missing_sub_node_names;
     bool is_loadAllType; // true: Store all geometry to geometry_array, false: Store by type
     bool is_pagedlod;
     // Storing Other Geometry
@@ -389,13 +417,12 @@ int get_lvl_num(std::string file_name){
         }
     }
     else if(p0 != std::string::npos){
-        int end = p0 + 2;
-        while (true) {
-            if (isdigit(stem[end]))
-                end++;
-            else
-                break;
+        size_t end = p0 + 2;
+        while (end < stem.size() &&
+               std::isdigit(static_cast<unsigned char>(stem[end]))) {
+            ++end;
         }
+        if (end == p0 + 2) return -1;
         std::string substr = stem.substr(p0 + 2, end - p0 - 2);
         try { return std::stol(substr); }
         catch (...) {
@@ -405,44 +432,51 @@ int get_lvl_num(std::string file_name){
     return -1;
 }
 
-osgb_utils::OsgbBuildStatus get_all_tree(std::string& file_name, osg_tree& root_tile) {
+osgb_utils::OsgbBuildStatus get_all_tree(const std::string& file_name, bool skip_missing, osg_tree& root_tile) {
     root_tile = osg_tree{};
     vector<string> fileNames = { file_name };
 
     // Log OSG plugin information on first call
-    static bool logged = false;
-    if (!logged) {
+    static std::once_flag plugin_log_once;
+    std::call_once(plugin_log_once, []() {
         log_osg_plugin_info();
-        logged = true;
-    }
+    });
 
-    InfoVisitor infoVisitor(get_parent(file_name));
+    InfoVisitor infoVisitor(get_parent(file_name), false, skip_missing);
     {   // add block to release Node
         osg::ref_ptr<osg::Node> root = osgDB::readNodeFiles(fileNames);
         if (!root) {
             std::string name = utf8_string(file_name.c_str());
             LOG_E("read node files [%s] fail!", name.c_str());
-            return osgb_utils::OsgbBuildStatus::PrunedOrEmpty;
+            return osgb_utils::OsgbBuildStatus::SourceFailure;
         }
         root_tile.file_name = file_name;
         root_tile.type = 1;
         root->accept(infoVisitor);
-        const auto visitor_status = osgb_utils::StatusFromCoordinateVisitor(
-            infoVisitor.coordinate_conversion_failed);
-        if (osgb_utils::ShouldAbortConversion(visitor_status)) {
-            LOG_E("Coordinate conversion failed while reading %s", file_name.c_str());
-            return visitor_status;
+    }
+
+    const auto visitor_status = osgb_utils::StatusFromCoordinateVisitor(
+        infoVisitor.coordinate_conversion_failed);
+    if (osgb_utils::ShouldAbortConversion(visitor_status)) {
+        LOG_E("Coordinate conversion failed while reading %s", file_name.c_str());
+        return visitor_status;
+    }
+
+    if (!infoVisitor.missing_sub_node_names.empty()) {
+        for (const std::string& missing : infoVisitor.missing_sub_node_names) {
+            LOG_E("Required PagedLOD file is missing: %s", missing.c_str());
         }
+        return osgb_utils::OsgbBuildStatus::SourceFailure;
     }
 
     for (auto& i : infoVisitor.sub_node_names) {
         osg_tree tree;
-        const auto child_status = get_all_tree(i, tree);
+        const auto child_status = get_all_tree(i, skip_missing, tree);
         const auto aggregate_status = osgb_utils::MergeRecursiveBuildStatus(
             osgb_utils::OsgbBuildStatus::Success, child_status);
         if (osgb_utils::ShouldAbortConversion(aggregate_status)) {
-            // A descendant coordinate failure is fatal for the whole tree. It
-            // must never be treated like an intentionally empty/pruned child.
+            // CoordinateFailure must cross every recursive boundary; unlike a
+            // deliberately pruned branch it must never be treated as an empty tree.
             return aggregate_status;
         }
         if (child_status == osgb_utils::OsgbBuildStatus::PrunedOrEmpty) {
@@ -458,17 +492,19 @@ osgb_utils::OsgbBuildStatus get_all_tree(std::string& file_name, osg_tree& root_
         }
     }
 
-    // When the node contains PagedLOD and Other nodes, create a new group node
+    // PagedLOD geometry and non-PagedLOD geometry are independent siblings.
+    // Keeping a content-less group above them ensures REPLACE refinement never
+    // hides the "Other" geometry at the coarse level or treats it as an LOD child.
     if (!infoVisitor.other_geometry_array.empty() && !infoVisitor.geometry_array.empty()) {
-        osg_tree new_root_tile;
-        new_root_tile.type = 0;
-        new_root_tile.file_name = file_name;
-        osg_tree tile;
-        tile.type = 2;
-        tile.file_name = file_name;
-        new_root_tile.sub_nodes.push_back(root_tile);
-        new_root_tile.sub_nodes.push_back(tile);
-        root_tile = new_root_tile;
+        osg_tree grouped_root;
+        grouped_root.type = 0;
+        grouped_root.file_name = file_name;
+        osg_tree other_tile;
+        other_tile.type = 2;
+        other_tile.file_name = file_name;
+        grouped_root.sub_nodes.push_back(std::move(root_tile));
+        grouped_root.sub_nodes.push_back(std::move(other_tile));
+        root_tile = std::move(grouped_root);
     }
     return osgb_utils::OsgbBuildStatus::Success;
 }
@@ -808,7 +844,7 @@ struct PrimitiveState
     int textcdAccessor;
 };
 
-void write_element_array_primitive(osg::Geometry* g, osg::PrimitiveSet* ps,
+bool write_element_array_primitive(osg::Geometry* g, osg::PrimitiveSet* ps,
                                    OsgBuildState* osgState, PrimitiveState* pmtState,
                                    DracoState* dracoState) {
   tinygltf::Primitive primits;
@@ -890,8 +926,7 @@ void write_element_array_primitive(osg::Geometry* g, osg::PrimitiveSet* ps,
     }
     default: {
       LOG_E("unsupport osg::PrimitiveSet::Type [%d]", t);
-      exit(1);
-      break;
+      return false;
     }
   }
   // vertex: full vertex and part indecis
@@ -944,8 +979,8 @@ void write_element_array_primitive(osg::Geometry* g, osg::PrimitiveSet* ps,
     }
   }
   // normal
-  osg::Vec3Array* normalArr = (osg::Vec3Array*)g->getNormalArray();
-  if (normalArr) {
+  osg::Vec3Array* normalArr = dynamic_cast<osg::Vec3Array*>(g->getNormalArray());
+  if (normalArr && normalArr->size() == g->getVertexArray()->getNumElements()) {
     if (pmtState->normalAccessor > -1 && osgState->draw_array_first == -1) {
       primits.attributes["NORMAL"] = pmtState->normalAccessor;
     } else {
@@ -971,10 +1006,12 @@ void write_element_array_primitive(osg::Geometry* g, osg::PrimitiveSet* ps,
         write_vec3_array(normalArr, osgState, point_max, point_min, true);
       }
     }
+  } else if (g->getNormalArray()) {
+    LOG_W("Skipping mismatched or unsupported normal array");
   }
   // textcoord
-  osg::Vec2Array* texArr = (osg::Vec2Array*)g->getTexCoordArray(0);
-  if (texArr) {
+  osg::Vec2Array* texArr = dynamic_cast<osg::Vec2Array*>(g->getTexCoordArray(0));
+  if (texArr && texArr->size() == g->getVertexArray()->getNumElements()) {
     if (pmtState->textcdAccessor > -1 && osgState->draw_array_first == -1) {
       primits.attributes["TEXCOORD_0"] = pmtState->textcdAccessor;
     } else {
@@ -998,6 +1035,8 @@ void write_element_array_primitive(osg::Geometry* g, osg::PrimitiveSet* ps,
         write_vec2_array(texArr, osgState);
       }
     }
+  } else if (g->getTexCoordArray(0)) {
+    LOG_W("Skipping mismatched or unsupported texture-coordinate array");
   }
   // material
   primits.material = -1;
@@ -1032,8 +1071,7 @@ void write_element_array_primitive(osg::Geometry* g, osg::PrimitiveSet* ps,
       break;
     default:
       LOG_E("Unsupport Primitive Mode: %d", (int)ps->getMode());
-      exit(1);
-      break;
+      return false;
   }
   osgState->model->meshes.back().primitives.push_back(primits);
   if (dracoState && dracoState->compressed) {
@@ -1048,13 +1086,32 @@ void write_element_array_primitive(osg::Geometry* g, osg::PrimitiveSet* ps,
     dracoExt["attributes"] = tinygltf::Value(dracoAttribs);
     backPrim.extensions["KHR_draco_mesh_compression"] = tinygltf::Value(dracoExt);
   }
+  return true;
 }
 
-void write_osgGeometry(osg::Geometry* g, OsgBuildState* osgState, bool enable_simplify, bool enable_draco)
+bool write_osgGeometry(osg::Geometry* g, OsgBuildState* osgState,
+                       bool enable_simplify, bool enable_draco,
+                       bool& draco_compressed)
 {
+    draco_compressed = false;
     if (enable_simplify) {
-        const SimplificationParams simplication_params = { .enable_simplification = true };
-        ::simplify_mesh_geometry(g, simplication_params);
+        try {
+            const SimplificationParams simplication_params = { .enable_simplification = true };
+            // simplify_mesh_geometry() is transactional: it prepares and
+            // validates replacements for every primitive before touching the
+            // OSG object.  A false result therefore means the original geometry
+            // is already intact and no incomplete array-only rollback is needed.
+            if (!::simplify_mesh_geometry(g, simplication_params)) {
+                LOG_W("Mesh simplification skipped: unsupported or invalid triangle data");
+            }
+        } catch (const std::exception& error) {
+            // Allocation failures and other C++ exceptions are non-fatal for
+            // conversion.  The transactional simplifier has not partially
+            // replaced primitive sets when an exception escapes.
+            LOG_W("Mesh simplification failed: %s", error.what());
+        } catch (...) {
+            LOG_W("Mesh simplification failed with an unknown error");
+        }
     }
     // Apply Draco compression if enabled
     DracoState dracoState = {false, -1, -1, -1, -1, -1};
@@ -1083,19 +1140,18 @@ void write_osgGeometry(osg::Geometry* g, OsgBuildState* osgState, bool enable_si
             dracoState.normId = dracoNormId;
             dracoState.texId = dracoTexId;
             dracoState.batchId = dracoBatchId;
+            draco_compressed = true;
         }
   }
 
-  osg::PrimitiveSet::Type t = g->getPrimitiveSet(0)->getType();
   PrimitiveState pmtState = {-1, -1, -1};
   for (unsigned int k = 0; k < g->getNumPrimitiveSets(); k++) {
     osg::PrimitiveSet* ps = g->getPrimitiveSet(k);
-    // if (t != ps->getType()) {
-    //   LOG_E("PrimitiveSets type are NOT same in osgb");
-    //   exit(1);
-    // }
-    write_element_array_primitive(g, ps, osgState, &pmtState, &dracoState);
+    if (!write_element_array_primitive(g, ps, osgState, &pmtState, &dracoState)) {
+        return false;
+    }
   }
+  return true;
 }
 
 bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, int node_type, bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true) {
@@ -1103,11 +1159,10 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
     std::string parent_path = get_parent(path);
 
     // Log OSG plugin information on first call
-    static bool logged = false;
-    if (!logged) {
+    static std::once_flag plugin_log_once;
+    std::call_once(plugin_log_once, []() {
         log_osg_plugin_info();
-        logged = true;
-    }
+    });
 
     osg::ref_ptr<osg::Node> root = osgDB::readNodeFiles(fileNames);
     if (!root.valid()) {
@@ -1142,29 +1197,38 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
     // mesh
     model.meshes.resize(1);
     int primitive_idx = 0;
+    bool has_draco_mesh = false;
     for (auto g : infoVisitor.geometry_array)
     {
         if (!g->getVertexArray() || g->getVertexArray()->getDataSize() == 0)
             continue;
 
-        write_osgGeometry(g, &osgState, enable_meshopt, enable_draco);
+        bool geometry_draco_compressed = false;
+        if (!write_osgGeometry(g, &osgState, enable_meshopt, enable_draco,
+                               geometry_draco_compressed)) {
+            return false;
+        }
+        has_draco_mesh = has_draco_mesh || geometry_draco_compressed;
         // update primitive material index
         if (infoVisitor.texture_array.size())
         {
-            for (unsigned int k = 0; k < g->getNumPrimitiveSets(); k++)
-            {
-                auto tex = infoVisitor.texture_map[g];
-                // if hava texture
-                if (tex)
+            // Check if geometry still has valid primitive sets after simplification
+            if (g->getNumPrimitiveSets() > 0) {
+                for (unsigned int k = 0; k < g->getNumPrimitiveSets(); k++)
                 {
-                    for (auto texture : infoVisitor.texture_array)
+                    auto tex = infoVisitor.texture_map[g];
+                    // if hava texture
+                    if (tex)
                     {
-                        model.meshes[0].primitives[primitive_idx].material++;
-                        if (tex == texture)
-                            break;
+                        for (auto texture : infoVisitor.texture_array)
+                        {
+                            model.meshes[0].primitives[primitive_idx].material++;
+                            if (tex == texture)
+                                break;
+                        }
                     }
+                    primitive_idx++;
                 }
-                primitive_idx++;
             }
         }
     }
@@ -1182,6 +1246,10 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
         osgState.point_max.y(),
         osgState.point_max.z()
     };
+    // Record the actual format produced for each image.  A compression request
+    // may legitimately fall back to PNG/JPEG, so the request flag alone must
+    // never drive KHR_texture_basisu metadata.
+    std::vector<bool> image_is_ktx2;
     // image
     {
         for (auto tex : infoVisitor.texture_array)
@@ -1191,23 +1259,30 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
             // Process texture using our mesh processor
             std::vector<unsigned char> image_data;
             std::string mime_type;
-            if (::process_texture(tex, image_data, mime_type, enable_texture_compress)) {
-                // Add image data to buffer
-                buffer.data.insert(buffer.data.end(), image_data.begin(), image_data.end());
-
-                // Create image with appropriate MIME type
-                tinygltf::Image image;
-                image.mimeType = mime_type;
-                image.bufferView = model.bufferViews.size();
-                model.images.push_back(image);
-
-                tinygltf::BufferView bfv;
-                bfv.buffer = 0;
-                bfv.byteOffset = buffer_start;
-                alignment_buffer(buffer.data);
-                bfv.byteLength = buffer.data.size() - buffer_start;
-                model.bufferViews.push_back(bfv);
+            if (!::process_texture(tex, image_data, mime_type, enable_texture_compress)) {
+                // Silently inserting a white placeholder hides corrupt or
+                // unsupported input and shifts texture/image indices.  Fail the
+                // tile conversion instead so the caller can report the source.
+                LOG_E("Failed to encode an OSGB texture");
+                return false;
             }
+
+            buffer.data.insert(buffer.data.end(), image_data.begin(), image_data.end());
+
+            tinygltf::Image image;
+            image.mimeType = mime_type;
+            image.bufferView = model.bufferViews.size();
+            model.images.push_back(image);
+            image_is_ktx2.push_back(mime_type == "image/ktx2");
+
+            tinygltf::BufferView bfv;
+            bfv.buffer = 0;
+            bfv.byteOffset = buffer_start;
+            // Padding belongs between buffer views, not inside the encoded
+            // image's byteLength; image decoders must receive exact file bytes.
+            bfv.byteLength = image_data.size();
+            model.bufferViews.push_back(bfv);
+            alignment_buffer(buffer.data);
         }
     }
     // node
@@ -1238,14 +1313,17 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
         model.extensionsUsed.push_back("KHR_materials_unlit");
     }
 
-    // Update extensions declaration to include KHR_texture_basisu when using KTX2
-    if (enable_texture_compress) {
+    const bool has_ktx2_images = std::any_of(
+        image_is_ktx2.begin(), image_is_ktx2.end(), [](bool value) { return value; });
+    // Declare BasisU only when at least one image really is KTX2.  This keeps a
+    // JPEG/PNG fallback valid even when --enable-texture-compress was requested.
+    if (has_ktx2_images) {
         model.extensionsRequired.push_back("KHR_texture_basisu");
         model.extensionsUsed.push_back("KHR_texture_basisu");
     }
 
     // Add Draco extension if compression is enabled
-    if (enable_draco) {
+    if (has_draco_mesh) {
         model.extensionsRequired.push_back("KHR_draco_mesh_compression");
         model.extensionsUsed.push_back("KHR_draco_mesh_compression");
     }
@@ -1270,15 +1348,14 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
             tinygltf::Texture texture;
             texture.sampler = 0;
 
-            // When using KTX2, we need to use the KHR_texture_basisu extension
-            if (enable_texture_compress) {
-                // For KTX2/Basis Universal, use the extension field instead of source
+            // Choose the texture representation per encoded image.  Mixed KTX2
+            // and PNG/JPEG output is valid and can occur after a recoverable
+            // Basis compression failure.
+            if (image_is_ktx2.at(texture_index)) {
                 tinygltf::Value::Object basisu_ext;
                 basisu_ext["source"] = tinygltf::Value(texture_index);
                 texture.extensions["KHR_texture_basisu"] = tinygltf::Value(basisu_ext);
-                // Note: Do NOT set texture.source when using the extension
             } else {
-                // For regular images (JPEG/PNG), use the source field
                 texture.source = texture_index;
             }
 
@@ -1289,101 +1366,35 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
     model.asset.version = "2.0";
     model.asset.generator = "fanvanzh";
 
+    // A material that samples a base-color texture requires the corresponding
+    // TEXCOORD_n attribute on every primitive using it. Invalid OSG UV arrays
+    // are intentionally omitted above, so fail this tile instead of emitting a
+    // textured material that cannot be sampled legally.
+    if (!osgb_utils::HasValidTexturedPrimitiveBindings(model)) {
+        LOG_E("Textured material is missing its required texture coordinates");
+        return false;
+    }
+
     std::ostringstream ss;
     bool res = gltf.WriteGltfSceneToStream(&model, ss, false, true);
-    if (res) {
-        glb_buff = ss.str();
+    if (!res) {
+        return false;
     }
-    return true;
+    glb_buff = ss.str();
+    return osgb_utils::IsValidGlb(glb_buff);
 }
 
 bool osgb2b3dm_buf(std::string path, std::string& b3dm_buf, TileBox& tile_box, int node_type, bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true)
 {
-    using nlohmann::json;
-
     std::string glb_buf;
     MeshInfo minfo;
-    bool ret = osgb2glb_buf(path, glb_buf, minfo, node_type, enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
-    if (!ret)
+    if (!osgb2glb_buf(path, glb_buf, minfo, node_type, enable_texture_compress,
+                      enable_meshopt, enable_draco, enable_unlit)) {
         return false;
-
+    }
     tile_box.max = minfo.max;
     tile_box.min = minfo.min;
-
-    int mesh_count = 1;
-    std::string feature_json_string;
-    feature_json_string += "{\"BATCH_LENGTH\":";
-    feature_json_string += std::to_string(mesh_count);
-    feature_json_string += "}";
-    while ((feature_json_string.size()+28) % 8 != 0 ) {
-        feature_json_string.push_back(' ');
-    }
-    json batch_json;
-    std::vector<int> ids;
-    for (int i = 0; i < mesh_count; ++i) {
-        ids.push_back(i);
-    }
-    std::vector<std::string> names;
-    for (int i = 0; i < mesh_count; ++i) {
-        std::string mesh_name = "mesh_";
-        mesh_name += std::to_string(i);
-        names.push_back(mesh_name);
-    }
-    batch_json["batchId"] = ids;
-    batch_json["name"] = names;
-    std::string batch_json_string = batch_json.dump();
-    while (batch_json_string.size() % 8 != 0 ) {
-        batch_json_string.push_back(' ');
-    }
-
-
-    // how length total ?
-    //test
-    //feature_json_string.clear();
-    //batch_json_string.clear();
-    //end-test
-
-    int feature_json_len = feature_json_string.size();
-    int feature_bin_len = 0;
-    int batch_json_len = batch_json_string.size();
-    int batch_bin_len = 0;
-
-    int header_len = 28;
-
-    // First, build the B3DM buffer without GLB to calculate the correct total length
-    b3dm_buf += "b3dm";
-    int version = 1;
-    put_val(b3dm_buf, version);
-    // Placeholder for total_len, will update later
-    int total_len_offset = b3dm_buf.size();
-    put_val(b3dm_buf, 0); // placeholder
-    put_val(b3dm_buf, feature_json_len);
-    put_val(b3dm_buf, feature_bin_len);
-    put_val(b3dm_buf, batch_json_len);
-    put_val(b3dm_buf, batch_bin_len);
-    b3dm_buf.append(feature_json_string.begin(),feature_json_string.end());
-    b3dm_buf.append(batch_json_string.begin(),batch_json_string.end());
-
-    // Ensure Feature Table JSON + Batch Table JSON end at 8-byte boundary
-    // so that GLB starts at 8-byte aligned offset
-    while (b3dm_buf.size() % 8 != 0) {
-        b3dm_buf.push_back(0x00);
-    }
-
-    // Append GLB data
-    b3dm_buf.append(glb_buf);
-
-    // Per 3D Tiles spec: B3DM total length must be 8-byte aligned
-    // Ensure the final B3DM buffer is 8-byte aligned
-    while (b3dm_buf.size() % 8 != 0) {
-        b3dm_buf.push_back(0x00);
-    }
-
-    // Update total_len in the header
-    int total_len = b3dm_buf.size();
-    *reinterpret_cast<int*>(&b3dm_buf[total_len_offset]) = total_len;
-
-    return true;
+    return osgb_utils::BuildB3dmFromGlb(glb_buf, b3dm_buf);
 }
 
 std::vector<double> convert_bbox(TileBox tile) {
@@ -1405,31 +1416,72 @@ std::vector<double> convert_bbox(TileBox tile) {
     return v;
 }
 
-void do_tile_job(osg_tree& tree, std::string out_path, int max_lvl, bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true) {
-    std::string json_str;
-    if (tree.file_name.empty()) return;
-    int lvl = get_lvl_num(tree.file_name);
-    if (lvl > max_lvl) return;
+enum class TileJobResult {
+    Success,
+    Pruned,
+    Failed,
+};
+
+TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_lvl,
+                          std::uint64_t& local_sequence,
+                          bool enable_texture_compress = false,
+                          bool enable_meshopt = false,
+                          bool enable_draco = false,
+                          bool enable_unlit = true) {
+    if (tree.file_name.empty()) {
+        return TileJobResult::Failed;
+    }
+    const int lvl = get_lvl_num(tree.file_name);
+    if (lvl >= 0 && lvl > max_lvl) {
+        // The caller removes pruned nodes from the hierarchy, preventing an
+        // empty b3dm_name from becoming content.uri="./" in tileset JSON.
+        return TileJobResult::Pruned;
+    }
+
     if (tree.type > 0) {
         std::string b3dm_buf;
-        osgb2b3dm_buf(tree.file_name, b3dm_buf, tree.bbox, tree.type, enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
-        std::string out_file = out_path;
-        out_file += "/";
-        out_file += replace(get_file_name(tree.file_name), ".osgb", tree.type != 2 ? ".b3dm" : "o.b3dm");
-        if (!b3dm_buf.empty()) {
-            write_file(out_file.c_str(), b3dm_buf.data(), b3dm_buf.size());
+        if (!osgb2b3dm_buf(tree.file_name, b3dm_buf, tree.bbox, tree.type,
+                           enable_texture_compress, enable_meshopt,
+                           enable_draco, enable_unlit) || b3dm_buf.empty()) {
+            LOG_E("Failed to build B3DM for %s", tree.file_name.c_str());
+            return TileJobResult::Failed;
         }
-        // test
-        // std::string glb_buf;
-        // std::vector<mesh_info> v_info;
-        // osgb2glb_buf(tree.file_name, glb_buf, v_info, tree.type);
-        // out_file = replace(out_file, ".b3dm", tree.type != 2 ? ".glb" : "o.glb");
-        // write_file(out_file.c_str(), glb_buf.data(), glb_buf.size());
-        // end test
+
+        // The counter belongs to this one output directory and follows the
+        // deterministic depth-first tree order. Parallel conversion of sibling
+        // directories therefore cannot affect names in this tileset.
+        tree.b3dm_name = osgb_utils::MakeStableB3dmName(
+            tree.file_name, tree.type, local_sequence++);
+        const std::filesystem::path out_file =
+            std::filesystem::path(out_path) / tree.b3dm_name;
+        if (!write_file(out_file.string().c_str(), b3dm_buf.data(), b3dm_buf.size())) {
+            LOG_E("Failed to write B3DM file: %s", out_file.string().c_str());
+            tree.b3dm_name.clear();
+            return TileJobResult::Failed;
+        }
     }
-    for (auto& i : tree.sub_nodes) {
-        do_tile_job(i,out_path,max_lvl, enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
+
+    std::vector<osg_tree> retained_children;
+    retained_children.reserve(tree.sub_nodes.size());
+    for (auto& child : tree.sub_nodes) {
+        const TileJobResult child_result = do_tile_job(
+            child, out_path, max_lvl, local_sequence,
+            enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
+        if (child_result == TileJobResult::Failed) {
+            return TileJobResult::Failed;
+        }
+        if (child_result == TileJobResult::Success) {
+            retained_children.push_back(std::move(child));
+        }
     }
+    tree.sub_nodes = std::move(retained_children);
+
+    // A content-less group with no retained children would serialize as an
+    // unusable empty tile; allow its parent to prune it too.
+    if (tree.type == 0 && tree.sub_nodes.empty()) {
+        return TileJobResult::Pruned;
+    }
+    return TileJobResult::Success;
 }
 
 void expend_box(TileBox& box, TileBox& box_new) {
@@ -1493,11 +1545,10 @@ std::string get_boundingRegion(TileBox bbox, double x, double y) {
     return box_str;
 }
 
-void calc_geometric_error(osg_tree& tree) {
-    const double EPS = 1e-12;
+void calc_geometric_error(osg_tree& tree, double error_scale = 1.5) {
     // depth first
     for (auto& i : tree.sub_nodes) {
-        calc_geometric_error(i);
+        calc_geometric_error(i, error_scale);
     }
     if (tree.sub_nodes.empty()) {
         tree.geometricError = get_geometric_error(tree.bbox);
@@ -1508,7 +1559,7 @@ void calc_geometric_error(osg_tree& tree) {
             max_sub_geometric_error = std::max(max_sub_geometric_error, sub_node.geometricError);
         }
 
-        tree.geometricError = max_sub_geometric_error * 2.0;
+        tree.geometricError = max_sub_geometric_error * error_scale;
     }
 }
 
@@ -1518,33 +1569,26 @@ encode_tile_json(osg_tree& tree, double x, double y)
     if (tree.bbox.max.empty() || tree.bbox.min.empty())
         return "";
 
-    std::string file_name = get_file_name(tree.file_name);
-    std::string parent_str = get_parent(tree.file_name);
-    std::string file_path = get_file_name(parent_str);
-
     char buf[512];
     sprintf(buf, "{ \"geometricError\":%.2f,", tree.geometricError);
     std::string tile = buf;
     // Per 3D Tiles spec: refine property must be set in root tiles
     tile += " \"refine\":\"REPLACE\",";
-    TileBox cBox = tree.bbox;
-    //cBox.extend(0.1);
-    std::string content_box = get_boundingBox(cBox);
     TileBox bbox = tree.bbox;
-    //bbox.extend(0.1);
     std::string tile_box = get_boundingBox(bbox);
 
     tile += tile_box;
     if (tree.type > 0) {
+        if (tree.b3dm_name.empty()) {
+            // A generated content tile must always point to a successfully
+            // written B3DM. Treat an empty name as an internal consistency error.
+            return "";
+        }
         tile += ", \"content\":{ \"uri\":";
-        // Data/Tile_0/Tile_0.b3dm
-        std::string uri_path = "./";
-        uri_path += file_name;
-        std::string uri = replace(uri_path, ".osgb", tree.type != 2 ? ".b3dm" : "o.b3dm");
-        tile += "\"";
-        tile += uri;
-        tile += "\",";
-        tile += content_box;
+        // JSON serialization performs all required escaping for unusual source
+        // file names instead of concatenating untrusted text between quotes.
+        tile += nlohmann::json("./" + osgb_utils::PercentEncodeUriPathSegment(
+                                      tree.b3dm_name)).dump();
         tile += "}";
     }
     // Only include children array if there are sub-nodes
@@ -1571,34 +1615,69 @@ extern "C" void*
 osgb23dtile_path(const char* in_path, const char* out_path,
                     double *box, int* len, double x, double y,
                     int max_lvl,
-                    bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true)
+                    bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true,
+                    bool skip_missing = false,
+                    double error_scale = 1.5)
 {
-    std::string path = osg_string(in_path);
-    osg_tree root;
-    const auto tree_status = get_all_tree(path, root);
-    if (tree_status != osgb_utils::OsgbBuildStatus::Success ||
-        root.file_name.empty())
-    {
-        LOG_E( "open file [%s] fail!", in_path);
+    try {
+        if (!in_path || !out_path || !box || !len ||
+            !osgb_utils::IsValidErrorScale(error_scale)) {
+            LOG_E("Invalid OSGB conversion arguments or error_scale");
+            return NULL;
+        }
+
+        const std::string path = osg_string(in_path);
+        osg_tree root;
+        const auto tree_status = get_all_tree(path, skip_missing, root);
+        if (tree_status != osgb_utils::OsgbBuildStatus::Success ||
+            root.file_name.empty()) {
+            LOG_E("Failed to build OSGB tree for [%s]", in_path);
+            return NULL;
+        }
+
+        // A per-call counter makes names stable and removes all shared mutable
+        // state from the Rayon-parallel FFI entry point.
+        std::uint64_t local_sequence = 0;
+        const TileJobResult job_result = do_tile_job(
+            root, out_path, max_lvl, local_sequence,
+            enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
+        if (job_result != TileJobResult::Success) {
+            LOG_E("OSGB tile generation failed or all nodes were pruned: %s", in_path);
+            return NULL;
+        }
+
+        extend_tile_box(root);
+        if (root.bbox.max.empty() || root.bbox.min.empty()) {
+            LOG_E("[%s] bbox is empty!", in_path);
+            return NULL;
+        }
+        calc_geometric_error(root, error_scale);
+        const std::string json = encode_tile_json(root, x, y);
+        if (json.empty() || json.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            LOG_E("Failed to serialize tileset JSON for %s", in_path);
+            return NULL;
+        }
+
+        root.bbox.extend(0.2);
+        memcpy(box, root.bbox.max.data(), 3 * sizeof(double));
+        memcpy(box + 3, root.bbox.min.data(), 3 * sizeof(double));
+        void* str = malloc(json.length());
+        if (!str && !json.empty()) {
+            LOG_E("Failed to allocate tileset JSON buffer");
+            return NULL;
+        }
+        memcpy(str, json.data(), json.length());
+        *len = static_cast<int>(json.length());
+        return str;
+    } catch (const std::exception& error) {
+        // Never allow a C++ exception to cross the extern "C" boundary into
+        // Rust; doing so is undefined behavior and can abort the whole batch.
+        LOG_E("OSGB conversion exception: %s", error.what());
+        return NULL;
+    } catch (...) {
+        LOG_E("OSGB conversion failed with an unknown exception");
         return NULL;
     }
-    do_tile_job(root, out_path, max_lvl, enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
-    extend_tile_box(root);
-    if (root.bbox.max.empty() || root.bbox.min.empty())
-    {
-        LOG_E( "[%s] bbox is empty!", in_path);
-        return NULL;
-    }
-    // prevent for root node disappear
-    calc_geometric_error(root);
-    std::string json = encode_tile_json(root, x, y);
-    root.bbox.extend(0.2);
-    memcpy(box, root.bbox.max.data(), 3 * sizeof(double));
-    memcpy(box + 3, root.bbox.min.data(), 3 * sizeof(double));
-    void* str = malloc(json.length());
-    memcpy(str, json.c_str(), json.length());
-    *len = json.length();
-    return str;
 }
 
 extern "C" bool

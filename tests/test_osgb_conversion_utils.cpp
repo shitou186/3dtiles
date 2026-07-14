@@ -1,6 +1,11 @@
 #include "osgb_conversion_utils.h"
+#include "tiny_gltf.h"
 
 #include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <string>
 
 namespace {
 
@@ -31,6 +36,174 @@ void glb_coordinate_failure_is_fatal() {
     assert(osgb_utils::ShouldAbortConversion(status));
 }
 
+void validates_geometric_error_scale() {
+    assert(osgb_utils::IsValidErrorScale(1.0));
+    assert(osgb_utils::IsValidErrorScale(1.5));
+    assert(!osgb_utils::IsValidErrorScale(0.999));
+    assert(!osgb_utils::IsValidErrorScale(0.0));
+    assert(!osgb_utils::IsValidErrorScale(-1.0));
+    assert(!osgb_utils::IsValidErrorScale(std::numeric_limits<double>::infinity()));
+    assert(!osgb_utils::IsValidErrorScale(std::numeric_limits<double>::quiet_NaN()));
+}
+
+void creates_deterministic_local_b3dm_names() {
+    assert(osgb_utils::MakeStableB3dmName("/data/Tile_0.osgb", 1, 12) ==
+           "Tile_0_0012.b3dm");
+    assert(osgb_utils::MakeStableB3dmName("C:\\Data\\Tile_0.OSGB", 2, 12) ==
+           "Tile_0_0012o.b3dm");
+    assert(osgb_utils::MakeStableB3dmName("C:\\Data\\Tile_0.OsGb", 1, 3) ==
+           "Tile_0_0003.b3dm");
+}
+
+void writes_little_endian_u32_without_alignment_assumptions() {
+    std::string buffer(8, '\0');
+    assert(osgb_utils::WriteUint32LE(buffer, 1, UINT32_C(0x78563412)));
+    assert(static_cast<unsigned char>(buffer[1]) == 0x12);
+    assert(static_cast<unsigned char>(buffer[2]) == 0x34);
+    assert(static_cast<unsigned char>(buffer[3]) == 0x56);
+    assert(static_cast<unsigned char>(buffer[4]) == 0x78);
+    assert(!osgb_utils::WriteUint32LE(buffer, 6, UINT32_C(1)));
+}
+
+void validates_glb_magic_and_declared_length() {
+    std::string glb(12, '\0');
+    glb.replace(0, 4, "glTF");
+    assert(osgb_utils::WriteUint32LE(glb, 4, 2));
+    assert(osgb_utils::WriteUint32LE(glb, 8, 12));
+    assert(osgb_utils::IsValidGlb(glb));
+
+    glb[0] = 'x';
+    assert(!osgb_utils::IsValidGlb(glb));
+    glb[0] = 'g';
+    assert(osgb_utils::WriteUint32LE(glb, 8, 16));
+    assert(!osgb_utils::IsValidGlb(glb));
+}
+
+std::string make_unaligned_but_valid_glb() {
+    // 12-byte GLB header + 8-byte chunk header + 8-byte JSON payload = 28.
+    // It is valid GLB (4-byte aligned) but needs four bytes of *internal* chunk
+    // padding before it can be embedded at the end of an 8-byte-aligned B3DM.
+    std::string glb(28, ' ');
+    glb.replace(0, 4, "glTF");
+    assert(osgb_utils::WriteUint32LE(glb, 4, 2));
+    assert(osgb_utils::WriteUint32LE(glb, 8, 28));
+    assert(osgb_utils::WriteUint32LE(glb, 12, 8));
+    assert(osgb_utils::WriteUint32LE(glb, 16, UINT32_C(0x4E4F534A)));
+    glb[20] = '{';
+    glb[21] = '}';
+    assert(osgb_utils::IsValidGlb(glb));
+    return glb;
+}
+
+void b3dm_wrapper_pads_inside_the_final_glb_chunk() {
+    const std::string source_glb = make_unaligned_but_valid_glb();
+    std::string b3dm;
+
+    assert(osgb_utils::BuildB3dmFromGlb(source_glb, b3dm));
+
+    std::uint32_t b3dm_length = 0;
+    std::uint32_t feature_json_length = 0;
+    assert(osgb_utils::ReadUint32LE(b3dm, 8, b3dm_length));
+    assert(osgb_utils::ReadUint32LE(b3dm, 12, feature_json_length));
+    assert(b3dm_length == b3dm.size());
+
+    const std::size_t glb_offset = 28 + feature_json_length;
+    assert(glb_offset % 8 == 0);
+    const std::string_view wrapped_glb(b3dm.data() + glb_offset,
+                                       b3dm.size() - glb_offset);
+    assert(wrapped_glb.size() == 32);
+    assert(osgb_utils::IsValidGlb(wrapped_glb));
+
+    std::uint32_t declared_glb_length = 0;
+    std::uint32_t final_chunk_length = 0;
+    assert(osgb_utils::ReadUint32LE(wrapped_glb, 8, declared_glb_length));
+    assert(osgb_utils::ReadUint32LE(wrapped_glb, 12, final_chunk_length));
+    assert(declared_glb_length == wrapped_glb.size());
+    assert(final_chunk_length == 12);
+    assert(wrapped_glb.substr(28) == "    ");
+}
+
+
+std::string make_glb_with_final_bin_chunk_at_four_mod_eight() {
+    // Header 12 + JSON chunk 12 + BIN chunk 12 = 36 bytes (4 mod 8).
+    std::string glb(36, '\0');
+    glb.replace(0, 4, "glTF");
+    assert(osgb_utils::WriteUint32LE(glb, 4, 2));
+    assert(osgb_utils::WriteUint32LE(glb, 8, 36));
+    assert(osgb_utils::WriteUint32LE(glb, 12, 4));
+    assert(osgb_utils::WriteUint32LE(glb, 16, UINT32_C(0x4E4F534A)));
+    glb[20] = '{';
+    glb[21] = '}';
+    glb[22] = ' ';
+    glb[23] = ' ';
+    assert(osgb_utils::WriteUint32LE(glb, 24, 4));
+    assert(osgb_utils::WriteUint32LE(glb, 28, UINT32_C(0x004E4942)));
+    glb[32] = 1;
+    glb[33] = 2;
+    glb[34] = 3;
+    glb[35] = 4;
+    assert(osgb_utils::IsValidGlb(glb));
+    return glb;
+}
+
+void b3dm_wrapper_does_not_overpad_the_final_bin_chunk() {
+    const std::string source_glb = make_glb_with_final_bin_chunk_at_four_mod_eight();
+    std::string b3dm;
+    assert(osgb_utils::BuildB3dmFromGlb(source_glb, b3dm));
+
+    std::uint32_t feature_json_length = 0;
+    assert(osgb_utils::ReadUint32LE(b3dm, 12, feature_json_length));
+    const std::size_t glb_offset = 28 + feature_json_length;
+    const std::string_view wrapped_glb(b3dm.data() + glb_offset,
+                                       b3dm.size() - glb_offset);
+    assert(osgb_utils::IsValidGlb(wrapped_glb));
+
+    // The original BIN payload remains exactly four bytes. Adding four more
+    // bytes directly to it could exceed glTF's maximum three bytes of BIN
+    // padding relative to buffers[0].byteLength.
+    std::uint32_t bin_length = 0;
+    assert(osgb_utils::ReadUint32LE(wrapped_glb, 24, bin_length));
+    assert(bin_length == 4);
+
+    // A 4-byte custom padding chunk (8-byte header + 4-byte payload) changes
+    // 36 bytes into 48 without modifying the BIN chunk's declared length.
+    assert(wrapped_glb.size() == 48);
+    std::uint32_t padding_chunk_length = 0;
+    std::uint32_t padding_chunk_type = 0;
+    assert(osgb_utils::ReadUint32LE(wrapped_glb, 36, padding_chunk_length));
+    assert(osgb_utils::ReadUint32LE(wrapped_glb, 40, padding_chunk_type));
+    assert(padding_chunk_length == 4);
+    assert(padding_chunk_type != UINT32_C(0x004E4942));
+    assert(padding_chunk_type != UINT32_C(0x4E4F534A));
+}
+
+void percent_encodes_b3dm_uri_path_segments_without_changing_names() {
+    assert(osgb_utils::PercentEncodeUriPathSegment("Tile #1%?.中.b3dm") ==
+           "Tile%20%231%25%3F.%E4%B8%AD.b3dm");
+    assert(osgb_utils::PercentEncodeUriPathSegment("nested/name.b3dm") ==
+           "nested%2Fname.b3dm");
+}
+
+
+void rejects_textured_material_without_required_texcoords() {
+    tinygltf::Model model;
+    model.textures.resize(1);
+    model.accessors.resize(1);
+    tinygltf::Material material;
+    material.pbrMetallicRoughness.baseColorTexture.index = 0;
+    model.materials.push_back(material);
+    tinygltf::Mesh mesh;
+    tinygltf::Primitive primitive;
+    primitive.material = 0;
+    mesh.primitives.push_back(primitive);
+    model.meshes.push_back(mesh);
+
+    assert(!osgb_utils::HasValidTexturedPrimitiveBindings(model));
+
+    model.meshes[0].primitives[0].attributes["TEXCOORD_0"] = 0;
+    assert(osgb_utils::HasValidTexturedPrimitiveBindings(model));
+}
+
 } // namespace
 
 int main() {
@@ -38,5 +211,13 @@ int main() {
     nested_coordinate_failure_overrides_parent_success();
     pruned_child_is_not_a_coordinate_failure();
     glb_coordinate_failure_is_fatal();
+    validates_geometric_error_scale();
+    creates_deterministic_local_b3dm_names();
+    writes_little_endian_u32_without_alignment_assumptions();
+    validates_glb_magic_and_declared_length();
+    b3dm_wrapper_pads_inside_the_final_glb_chunk();
+    b3dm_wrapper_does_not_overpad_the_final_bin_chunk();
+    percent_encodes_b3dm_uri_path_segments_without_changing_names();
+    rejects_textured_material_without_required_texcoords();
     return 0;
 }
