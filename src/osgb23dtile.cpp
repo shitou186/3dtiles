@@ -638,6 +638,7 @@ tinygltf::Material make_color_material_osgb(double r, double g, double b) {
     return material;
 }
 
+
 bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
                             std::string& glb_buff,
                             MeshInfo& mesh_info,
@@ -653,7 +654,6 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
     osgb_gltf_writer::BuildState osgState{&buffer, &model};
     // mesh
     model.meshes.resize(1);
-    int primitive_idx = 0;
     bool has_draco_mesh = false;
     for (auto g : loaded.geometries)
     {
@@ -672,7 +672,8 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
                      source_index < g->getNumPrimitiveSets(); ++source_index) {
                     const osg::PrimitiveSet* source =
                         g->getPrimitiveSet(source_index);
-                    if (!source) continue;
+                    if (!source ||
+                        !osgb_gltf_writer::HasPrimitiveContent(*source)) continue;
                     NormalizedPrimitive normalized;
                     const PrimitiveConversionStatus status =
                         ExtractTriangleIndices(
@@ -757,13 +758,23 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
                     return result;
                 };
         }
+        std::vector<GLenum> emitted_source_modes;
+        emitted_source_modes.reserve(g->getNumPrimitiveSets());
         if (!osgb_gltf_writer::WriteGeometry(
                 *g, osgState, writer_options,
-                geometry_draco_compressed, hooks_ptr)) {
+                geometry_draco_compressed, hooks_ptr,
+                &emitted_source_modes)) {
+            return false;
+        }
+        const std::size_t primitive_end =
+            model.meshes[0].primitives.size();
+        const std::size_t emitted_count = primitive_end - primitive_begin;
+        if (emitted_source_modes.size() != emitted_count) {
+            // Writer output and its source-mode ledger are one contract. Do
+            // not index either collection when that invariant is violated.
             return false;
         }
         if (build_stats) {
-            const std::size_t primitive_end = model.meshes[0].primitives.size();
             AddStat(build_stats->primitives_total,
                     ToStatBytes(primitive_end - primitive_begin));
             std::uint64_t serialized_draco = 0;
@@ -772,14 +783,14 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
                 if (primitive.extensions.count("KHR_draco_mesh_compression") != 0) {
                     AddStat(serialized_draco, 1);
                 }
-                const osg::PrimitiveSet* source = g->getPrimitiveSet(
-                    static_cast<unsigned int>(index - primitive_begin));
-                if (source && source->getMode() != GL_TRIANGLES &&
+                const GLenum source_mode =
+                    emitted_source_modes[index - primitive_begin];
+                if (source_mode != GL_TRIANGLES &&
                     primitive.mode == TINYGLTF_MODE_TRIANGLES &&
-                    (source->getMode() == GL_TRIANGLE_STRIP ||
-                     source->getMode() == GL_TRIANGLE_FAN ||
-                     source->getMode() == GL_QUADS ||
-                     source->getMode() == GL_QUAD_STRIP)) {
+                    (source_mode == GL_TRIANGLE_STRIP ||
+                     source_mode == GL_TRIANGLE_FAN ||
+                     source_mode == GL_QUADS ||
+                     source_mode == GL_QUAD_STRIP)) {
                     AddStat(build_stats->topologies_converted, 1);
                 }
             }
@@ -790,30 +801,21 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
             }
         }
         has_draco_mesh = has_draco_mesh || geometry_draco_compressed;
-        // update primitive material index
-        if (!loaded.textures.empty())
-        {
-            // Check if geometry still has valid primitive sets after simplification
-            if (g->getNumPrimitiveSets() > 0) {
-                for (unsigned int k = 0; k < g->getNumPrimitiveSets(); k++)
-                {
-                    const auto mapped_texture = loaded.texture_map.find(g);
-                    auto tex = mapped_texture == loaded.texture_map.end()
-                                   ? nullptr
-                                   : mapped_texture->second;
-                    // if hava texture
-                    if (tex)
-                    {
-                        for (auto texture : loaded.textures)
-                        {
-                            model.meshes[0].primitives[primitive_idx].material++;
-                            if (tex == texture)
-                                break;
-                        }
-                    }
-                    primitive_idx++;
-                }
-            }
+        const auto mapped_texture = loaded.texture_map.find(g);
+        osg::Texture* texture = mapped_texture == loaded.texture_map.end()
+                                    ? nullptr
+                                    : mapped_texture->second;
+        const int material_index =
+            osgb_gltf_writer::ResolveTextureMaterialIndex(
+                loaded.textures, texture);
+        if (material_index >= 0 &&
+            !osgb_gltf_writer::AssignMaterialToPrimitiveRange(
+                model, 0, primitive_begin, primitive_end,
+                material_index)) {
+            // A valid texture with an invalid emitted range is an internal
+            // bookkeeping error; failing is safer than emitting wrong material
+            // references or writing beyond the primitive vector.
+            return false;
         }
     }
     // empty geometry or empty vertex-array

@@ -453,12 +453,53 @@ DracoPrimitiveResult MakeDracoCandidate(
 
 } // namespace
 
+bool HasPrimitiveContent(const osg::PrimitiveSet& primitive) noexcept {
+    if (primitive.getType() ==
+        osg::PrimitiveSet::DrawArraysPrimitiveType) {
+        const auto* arrays = dynamic_cast<const osg::DrawArrays*>(&primitive);
+        // A type/cast disagreement is structural corruption, not an empty
+        // placeholder. Leave it on the strict writer path so it cannot vanish.
+        return !arrays || arrays->getCount() > 0;
+    }
+    return primitive.getNumIndices() > 0;
+}
+
+int ResolveTextureMaterialIndex(
+    const std::vector<osg::Texture*>& textures,
+    const osg::Texture* texture) noexcept {
+    if (!texture) return -1;
+    const auto found = std::find(textures.begin(), textures.end(), texture);
+    if (found == textures.end()) return -1;
+    const auto index = std::distance(textures.begin(), found);
+    if (index > std::numeric_limits<int>::max()) return -1;
+    return static_cast<int>(index);
+}
+
+bool AssignMaterialToPrimitiveRange(
+    tinygltf::Model& model,
+    std::size_t mesh_index,
+    std::size_t primitive_begin,
+    std::size_t primitive_end,
+    int material_index) noexcept {
+    if (material_index < 0 || mesh_index >= model.meshes.size()) return false;
+    auto& primitives = model.meshes[mesh_index].primitives;
+    if (primitive_begin > primitive_end ||
+        primitive_end > primitives.size()) return false;
+    for (std::size_t index = primitive_begin;
+         index < primitive_end; ++index) {
+        primitives[index].material = material_index;
+    }
+    return true;
+}
+
 bool WriteGeometry(const osg::Geometry& geometry,
                    BuildState& state,
                    const Options& options,
                    bool& has_draco,
-                   const CandidateHooks* hooks) {
+                   const CandidateHooks* hooks,
+                   std::vector<GLenum>* emitted_source_modes) {
     has_draco = false;
+    if (emitted_source_modes) emitted_source_modes->clear();
     if (!state.buffer || !state.model || state.model->meshes.empty()) {
         return false;
     }
@@ -468,12 +509,36 @@ bool WriteGeometry(const osg::Geometry& geometry,
         return false;
     }
 
+
+    const std::size_t old_buffer_size = state.buffer->data.size();
+    const std::size_t old_view_count = state.model->bufferViews.size();
+    const std::size_t old_accessor_count = state.model->accessors.size();
+    const std::size_t old_primitive_count =
+        state.model->meshes.back().primitives.size();
+    const osg::Vec3f old_maximum = state.point_max;
+    const osg::Vec3f old_minimum = state.point_min;
+    const auto fail_geometry = [&]() {
+        // One Geometry append is transactional. A strict source failure must
+        // not expose half-written bytes/accessors/primitives as a valid model,
+        // while earlier successful Geometry objects remain intact.
+        state.buffer->data.resize(old_buffer_size);
+        state.model->bufferViews.resize(old_view_count);
+        state.model->accessors.resize(old_accessor_count);
+        state.model->meshes.back().primitives.resize(old_primitive_count);
+        state.point_max = old_maximum;
+        state.point_min = old_minimum;
+        has_draco = false;
+        if (emitted_source_modes) emitted_source_modes->clear();
+        return false;
+    };
     SharedAccessors shared;
     for (unsigned int primitive_index = 0;
          primitive_index < geometry.getNumPrimitiveSets(); ++primitive_index) {
         const osg::PrimitiveSet* source =
             geometry.getPrimitiveSet(primitive_index);
-        if (!source) return false;
+        if (!source) return fail_geometry();
+
+        if (!HasPrimitiveContent(*source)) continue;
 
         NormalizedPrimitive normalized;
         const PrimitiveConversionStatus conversion =
@@ -481,6 +546,12 @@ bool WriteGeometry(const osg::Geometry& geometry,
         const bool surface_candidate =
             conversion == PrimitiveConversionStatus::Unchanged ||
             conversion == PrimitiveConversionStatus::Converted;
+        if (conversion == PrimitiveConversionStatus::Invalid) {
+            // Empty content was handled above. Invalid here therefore means a
+            // nonempty malformed stream (for example, incomplete TRIANGLES or
+            // an out-of-range index) and must fail rather than fall back.
+            return fail_geometry();
+        }
 
         // Every decision/result is recreated in this loop. In particular, an
         // Invalid/NoSizeBenefit result cannot leave a bufferView or attribute
@@ -547,35 +618,40 @@ bool WriteGeometry(const osg::Geometry& geometry,
                 source->getMode() == GL_QUAD_STRIP;
             if (simplification_adopted || mandatory_normalization) {
                 if (!surface_candidate || selected_triangles.empty()) {
-                    return false;
+                    return fail_geometry();
                 }
                 output.indices =
                     AddIndexAccessor(selected_triangles, state, false);
                 output.mode = TINYGLTF_MODE_TRIANGLES;
             } else {
                 output.mode = GltfMode(source->getMode());
-                if (output.mode < 0) return false;
+                if (output.mode < 0) return fail_geometry();
                 std::vector<std::uint32_t> original_indices;
-                if (!OriginalIndices(*source, original_indices)) return false;
+                if (!OriginalIndices(*source, original_indices)) {
+                    return fail_geometry();
+                }
                 if (source->getType() ==
                     osg::PrimitiveSet::DrawArraysPrimitiveType) {
                     output.indices = -1;
                 } else {
                     output.indices =
                         AddIndexAccessor(original_indices, state, false);
-                    if (output.indices < 0) return false;
+                    if (output.indices < 0) return fail_geometry();
                 }
             }
             if (!AddBaselineAttributes(
                     geometry, *source,
                     simplification_adopted || mandatory_normalization,
                     state, shared, output)) {
-                return false;
+                return fail_geometry();
             }
         }
         state.model->meshes.back().primitives.push_back(std::move(output));
+        if (emitted_source_modes) {
+            emitted_source_modes->push_back(source->getMode());
+        }
     }
-    return geometry.getNumPrimitiveSets() > 0;
+    return true;
 }
 
 } // namespace osgb_gltf_writer

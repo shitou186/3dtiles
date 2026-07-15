@@ -5,6 +5,7 @@
 
 #include <osg/Geometry>
 #include <osg/PrimitiveSet>
+#include <osg/Texture2D>
 
 #include <cassert>
 #include <cstdint>
@@ -348,6 +349,204 @@ void malformed_simplification_candidates_fall_back_per_primitive() {
     assert(error.empty());
 }
 
+void empty_primitive_is_skipped_without_suppressing_valid_siblings() {
+    osg::ref_ptr<osg::Geometry> geometry = make_mixed_geometry();
+    geometry->insertPrimitiveSet(
+        1, new osg::DrawElementsUShort(GL_TRIANGLES));
+
+    tinygltf::Model model;
+    model.meshes.resize(1);
+    tinygltf::Buffer buffer;
+    osgb_gltf_writer::BuildState state{&buffer, &model};
+    osgb_gltf_writer::Options options{true, true};
+    int simplification_calls = 0;
+    int compression_calls = 0;
+    osgb_gltf_writer::CandidateHooks hooks;
+    hooks.simplify = [&simplification_calls](
+                         const osg::Geometry&,
+                         const NormalizedPrimitive&,
+                         const SimplificationParams&) {
+        ++simplification_calls;
+        PrimitiveSimplificationResult result;
+        result.decision = SimplificationDecision::Unchanged;
+        return result;
+    };
+    hooks.compress = [&compression_calls](
+                         const osg::Geometry&,
+                         const std::vector<std::uint32_t>&,
+                         const DracoCompressionParams&) {
+        ++compression_calls;
+        DracoPrimitiveResult result;
+        result.decision = DracoDecision::NoSizeBenefit;
+        return result;
+    };
+
+    bool has_draco = false;
+    std::vector<GLenum> emitted_source_modes;
+    assert(osgb_gltf_writer::WriteGeometry(
+        *geometry, state, options, has_draco, &hooks,
+        &emitted_source_modes));
+    assert(!has_draco);
+    assert(simplification_calls == 2);
+    assert(compression_calls == 2);
+    assert(model.meshes[0].primitives.size() == 2);
+    assert(model.meshes[0].primitives[0].mode ==
+           TINYGLTF_MODE_TRIANGLE_STRIP);
+    assert(model.meshes[0].primitives[1].mode ==
+           TINYGLTF_MODE_TRIANGLE_FAN);
+    assert((emitted_source_modes ==
+            std::vector<GLenum>{GL_TRIANGLE_STRIP,
+                                GL_TRIANGLE_FAN}));
+
+    model.buffers.push_back(std::move(buffer));
+    std::string error;
+    assert(gltf_validation::ValidateModel(model, error));
+    assert(error.empty());
+}
+
+void geometry_with_only_empty_primitives_is_a_successful_no_op() {
+    osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+    osg::ref_ptr<osg::Vec3Array> positions = new osg::Vec3Array();
+    positions->push_back(osg::Vec3(0.0f, 0.0f, 0.0f));
+    geometry->setVertexArray(positions);
+    geometry->addPrimitiveSet(
+        new osg::DrawElementsUShort(GL_TRIANGLES));
+    geometry->addPrimitiveSet(new osg::DrawArrays(GL_TRIANGLES, 0, 0));
+
+    tinygltf::Model model;
+    model.meshes.resize(1);
+    tinygltf::Buffer buffer;
+    osgb_gltf_writer::BuildState state{&buffer, &model};
+    bool has_draco = false;
+    assert(osgb_gltf_writer::WriteGeometry(
+        *geometry, state, {}, has_draco));
+    assert(!has_draco);
+    assert(model.meshes[0].primitives.empty());
+    assert(buffer.data.empty());
+}
+
+void invalid_nonempty_triangle_indices_fail_the_geometry_write() {
+    const std::vector<std::vector<std::uint32_t>> invalid_streams = {
+        {0u, 1u, 99u},
+        {0u, 1u},
+    };
+    for (const auto& indices : invalid_streams) {
+        osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+        osg::ref_ptr<osg::Vec3Array> positions = new osg::Vec3Array();
+        positions->push_back(osg::Vec3(0.0f, 0.0f, 0.0f));
+        positions->push_back(osg::Vec3(1.0f, 0.0f, 0.0f));
+        positions->push_back(osg::Vec3(0.0f, 1.0f, 0.0f));
+        geometry->setVertexArray(positions);
+        osg::ref_ptr<osg::DrawElementsUInt> triangles =
+            new osg::DrawElementsUInt(GL_TRIANGLES);
+        for (std::uint32_t index : indices) {
+            triangles->push_back(index);
+        }
+        geometry->addPrimitiveSet(triangles);
+
+        tinygltf::Model model;
+        model.meshes.resize(1);
+        tinygltf::Buffer buffer;
+        osgb_gltf_writer::BuildState state{&buffer, &model};
+        bool has_draco = false;
+        assert(!osgb_gltf_writer::WriteGeometry(
+            *geometry, state, {}, has_draco));
+        assert(!has_draco);
+        // A failed Geometry must not expose a primitive that a caller could
+        // mistake for a successfully serialized model.
+        assert(model.meshes[0].primitives.empty());
+        assert(model.accessors.empty());
+        assert(model.bufferViews.empty());
+        assert(buffer.data.empty());
+    }
+}
+
+
+void texture_material_index_resolution_handles_absent_and_found_textures() {
+    osg::ref_ptr<osg::Texture2D> first = new osg::Texture2D();
+    osg::ref_ptr<osg::Texture2D> second = new osg::Texture2D();
+    osg::ref_ptr<osg::Texture2D> missing = new osg::Texture2D();
+    const std::vector<osg::Texture*> textures = {first.get(), second.get()};
+
+    assert(osgb_gltf_writer::ResolveTextureMaterialIndex({}, nullptr) == -1);
+    assert(osgb_gltf_writer::ResolveTextureMaterialIndex(
+               textures, nullptr) == -1);
+    assert(osgb_gltf_writer::ResolveTextureMaterialIndex(
+               textures, missing.get()) == -1);
+    assert(osgb_gltf_writer::ResolveTextureMaterialIndex(
+               textures, first.get()) == 0);
+    assert(osgb_gltf_writer::ResolveTextureMaterialIndex(
+               textures, second.get()) == 1);
+}
+
+void material_assignment_changes_only_the_requested_emitted_ranges() {
+    tinygltf::Model model;
+    model.meshes.resize(1);
+    model.meshes[0].primitives.resize(6);
+    for (tinygltf::Primitive& primitive : model.meshes[0].primitives) {
+        primitive.material = -1;
+    }
+
+    // Two successful ranges model two Geometry writes. The first source can
+    // be valid+empty+valid: only its two emitted primitives occupy [1, 3).
+    assert(osgb_gltf_writer::AssignMaterialToPrimitiveRange(
+        model, 0, 1, 3, 1));
+    assert(osgb_gltf_writer::AssignMaterialToPrimitiveRange(
+        model, 0, 3, 5, 0));
+    assert(model.meshes[0].primitives[0].material == -1);
+    assert(model.meshes[0].primitives[1].material == 1);
+    assert(model.meshes[0].primitives[2].material == 1);
+    assert(model.meshes[0].primitives[3].material == 0);
+    assert(model.meshes[0].primitives[4].material == 0);
+    assert(model.meshes[0].primitives[5].material == -1);
+
+    const std::vector<int> before = {-1, 1, 1, 0, 0, -1};
+    assert(!osgb_gltf_writer::AssignMaterialToPrimitiveRange(
+        model, 1, 0, 1, 0));
+    assert(!osgb_gltf_writer::AssignMaterialToPrimitiveRange(
+        model, 0, 4, 3, 0));
+    assert(!osgb_gltf_writer::AssignMaterialToPrimitiveRange(
+        model, 0, 0, 7, 0));
+    assert(!osgb_gltf_writer::AssignMaterialToPrimitiveRange(
+        model, 0, 0, 1, -1));
+    for (std::size_t index = 0; index < before.size(); ++index) {
+        assert(model.meshes[0].primitives[index].material == before[index]);
+    }
+}
+
+void unsupported_line_topology_keeps_its_baseline_representation() {
+    osg::ref_ptr<osg::Geometry> geometry = new osg::Geometry();
+    osg::ref_ptr<osg::Vec3Array> positions = new osg::Vec3Array();
+    positions->push_back(osg::Vec3(0.0f, 0.0f, 0.0f));
+    positions->push_back(osg::Vec3(1.0f, 0.0f, 0.0f));
+    geometry->setVertexArray(positions);
+    osg::ref_ptr<osg::DrawElementsUInt> lines =
+        new osg::DrawElementsUInt(GL_LINES);
+    lines->push_back(0u);
+    lines->push_back(1u);
+    geometry->addPrimitiveSet(lines);
+
+    tinygltf::Model model;
+    model.meshes.resize(1);
+    tinygltf::Buffer buffer;
+    osgb_gltf_writer::BuildState state{&buffer, &model};
+    std::vector<GLenum> emitted_source_modes;
+    bool has_draco = false;
+    assert(osgb_gltf_writer::WriteGeometry(
+        *geometry, state, {true, true}, has_draco, nullptr,
+        &emitted_source_modes));
+    assert(!has_draco);
+    assert(model.meshes[0].primitives.size() == 1);
+    assert(model.meshes[0].primitives[0].mode == TINYGLTF_MODE_LINE);
+    assert(model.meshes[0].primitives[0].indices >= 0);
+    assert(model.accessors[model.meshes[0].primitives[0].indices].count == 2);
+    assert((emitted_source_modes == std::vector<GLenum>{GL_LINES}));
+
+    model.buffers.push_back(std::move(buffer));
+    std::string error;
+    assert(gltf_validation::ValidateModel(model, error));
+    assert(error.empty());
+}
 } // namespace
 
 int main() {
@@ -356,5 +555,11 @@ int main() {
     adopted_draw_arrays_indices_keep_the_global_vertex_domain();
     malformed_adopted_draco_rolls_back_and_falls_back_locally();
     malformed_simplification_candidates_fall_back_per_primitive();
+    empty_primitive_is_skipped_without_suppressing_valid_siblings();
+    geometry_with_only_empty_primitives_is_a_successful_no_op();
+    invalid_nonempty_triangle_indices_fail_the_geometry_write();
+    unsupported_line_topology_keeps_its_baseline_representation();
+    texture_material_index_resolution_handles_absent_and_found_textures();
+    material_assignment_changes_only_the_requested_emitted_ranges();
     return 0;
 }

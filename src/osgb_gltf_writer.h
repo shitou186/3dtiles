@@ -2,10 +2,16 @@
 
 #include "mesh_processor.h"
 
+#include <cstddef>
 #include <functional>
+#include <vector>
 
 #include <osg/Geometry>
 #include <osg/Vec3f>
+
+namespace osg {
+class Texture;
+}
 
 namespace tinygltf {
 class Buffer;
@@ -39,13 +45,37 @@ struct CandidateHooks {
         const DracoCompressionParams&)> compress;
 };
 
-// Appends one glTF primitive per source PrimitiveSet, in source order. Candidate
-// failures are local: they select that primitive's original uncompressed path
-// and never discard or rewrite sibling primitive state.
+// Empty OSG placeholders have no renderable content and are intentionally a
+// no-op. Nonempty malformed PrimitiveSets are not classified as empty and must
+// continue through the writer's strict validation path.
+bool HasPrimitiveContent(const osg::PrimitiveSet& primitive) noexcept;
+
+// Texture order is also material order in the OSGB tile builder. Null or
+// missing textures have no material and return -1.
+int ResolveTextureMaterialIndex(
+    const std::vector<osg::Texture*>& textures,
+    const osg::Texture* texture) noexcept;
+
+// Assigns one material only to [primitive_begin, primitive_end) in one mesh.
+// Invalid mesh/range/material inputs return false without modifying the model.
+bool AssignMaterialToPrimitiveRange(
+    tinygltf::Model& model,
+    std::size_t mesh_index,
+    std::size_t primitive_begin,
+    std::size_t primitive_end,
+    int material_index) noexcept;
+
+// Appends one glTF primitive per nonempty source PrimitiveSet, in source order.
+// Empty-only Geometry is a successful no-op so the tile-level empty check can
+// decide whether the complete tile is valid. Candidate failures remain local;
+// malformed source data fails this Geometry transaction. When requested,
+// emitted_source_modes receives exactly one source GLenum for every appended
+// primitive, in the same order.
 bool WriteGeometry(const osg::Geometry& geometry,
                    BuildState& state,
                    const Options& options,
                    bool& has_draco,
-                   const CandidateHooks* hooks = nullptr);
+                   const CandidateHooks* hooks = nullptr,
+                   std::vector<GLenum>* emitted_source_modes = nullptr);
 
 } // namespace osgb_gltf_writer
