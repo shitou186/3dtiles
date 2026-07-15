@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -140,6 +142,228 @@ void validates_b3dm_structure_and_selects_complete_candidates() {
     invalid_optimized[0] = 'x';
     assert(osgb_utils::ChooseB3dmCandidate(b3dm, invalid_optimized) ==
            osgb_utils::B3dmCandidateChoice::Baseline);
+}
+
+void selects_complete_b3dm_bytes_and_preserves_baseline_bounds() {
+    const std::string smaller_glb = make_minimal_valid_glb();
+    std::string larger_glb = smaller_glb;
+    // GLB chunks and their payloads are four-byte aligned, so four bytes is
+    // the smallest constructible valid payload difference. Selection must
+    // still compare the complete, aligned B3DM containers rather than a GLB
+    // estimate or the size of an individual compressed asset.
+    append_le32(larger_glb, 4);
+    append_le32(larger_glb, UINT32_C(0x54534554));
+    larger_glb.append(4, '\0');
+    assert(osgb_utils::WriteUint32LE(
+        larger_glb, 8, static_cast<std::uint32_t>(larger_glb.size())));
+
+    std::string smaller_b3dm;
+    std::string larger_b3dm;
+    assert(osgb_utils::WrapGlbAsB3dm(smaller_glb, smaller_b3dm));
+    assert(osgb_utils::WrapGlbAsB3dm(larger_glb, larger_b3dm));
+    assert(smaller_b3dm.size() < larger_b3dm.size());
+
+    const osgb_utils::B3dmBounds baseline_bounds{
+        {-100.25, 2.5, 7.75}, {300.0, 400.5, 900.25}};
+    osgb_utils::B3dmSelectionResult result;
+
+    assert(osgb_utils::SelectCompleteB3dm(
+        larger_b3dm, smaller_b3dm, baseline_bounds, result));
+    assert(result.choice == osgb_utils::B3dmCandidateChoice::Optimized);
+    assert(result.bytes == smaller_b3dm);
+    assert(result.bounds.min == baseline_bounds.min);
+    assert(result.bounds.max == baseline_bounds.max);
+
+    assert(osgb_utils::SelectCompleteB3dm(
+        smaller_b3dm, larger_b3dm, baseline_bounds, result));
+    assert(result.choice == osgb_utils::B3dmCandidateChoice::Baseline);
+    assert(result.bytes == smaller_b3dm);
+    assert(result.bounds.min == baseline_bounds.min);
+    assert(result.bounds.max == baseline_bounds.max);
+}
+
+std::string make_larger_valid_glb() {
+    std::string glb = make_minimal_valid_glb();
+    append_le32(glb, 4);
+    append_le32(glb, UINT32_C(0x54534554));
+    glb.append(4, '\0');
+    assert(osgb_utils::WriteUint32LE(
+        glb, 8, static_cast<std::uint32_t>(glb.size())));
+    return glb;
+}
+
+void orchestrates_one_load_shared_capability_and_baseline_bounds() {
+    const osgb_utils::B3dmBuildRequest request{true, true, true, false};
+    const osgb_utils::B3dmBounds baseline_bounds{
+        {-10.0, -20.0, -30.0}, {10.0, 20.0, 30.0}};
+    const osgb_utils::B3dmBounds optimized_bounds{
+        {-1.0, -2.0, -3.0}, {1.0, 2.0, 3.0}};
+    int load_count = 0;
+    std::vector<osgb_utils::B3dmBuildRequest> build_options;
+    std::vector<bool> texture_capabilities;
+
+    osgb_utils::B3dmSelectionResult result;
+    const bool ok = osgb_utils::BuildAndSelectB3dm(
+        request,
+        [&]() {
+            ++load_count;
+            return true;
+        },
+        [&](const osgb_utils::B3dmBuildRequest& options,
+            bool enable_ktx2_candidates,
+            std::string& glb,
+            osgb_utils::B3dmBounds& bounds) {
+            build_options.push_back(options);
+            texture_capabilities.push_back(enable_ktx2_candidates);
+            if (build_options.size() == 1) {
+                glb = make_larger_valid_glb();
+                bounds = baseline_bounds;
+            } else {
+                glb = make_minimal_valid_glb();
+                bounds = optimized_bounds;
+            }
+            return true;
+        },
+        result);
+
+    std::string expected_optimized;
+    assert(osgb_utils::WrapGlbAsB3dm(
+        make_minimal_valid_glb(), expected_optimized));
+    assert(ok);
+    assert(load_count == 1);
+    assert(build_options.size() == 2);
+    assert(!build_options[0].enable_texture_compress);
+    assert(!build_options[0].enable_simplify);
+    assert(!build_options[0].enable_draco);
+    assert(!build_options[0].enable_unlit);
+    assert(build_options[1].enable_texture_compress);
+    assert(build_options[1].enable_simplify);
+    assert(build_options[1].enable_draco);
+    assert(!build_options[1].enable_unlit);
+    assert(texture_capabilities == std::vector<bool>({true, true}));
+    assert(result.choice == osgb_utils::B3dmCandidateChoice::Optimized);
+    assert(result.bytes == expected_optimized);
+    assert(result.bounds.min == baseline_bounds.min);
+    assert(result.bounds.max == baseline_bounds.max);
+}
+
+void skips_second_build_when_no_optimization_is_requested() {
+    const osgb_utils::B3dmBuildRequest request{false, false, false, true};
+    const osgb_utils::B3dmBounds bounds{{0.0, 1.0, 2.0},
+                                        {3.0, 4.0, 5.0}};
+    int load_count = 0;
+    int build_count = 0;
+    osgb_utils::B3dmSelectionResult result;
+    assert(osgb_utils::BuildAndSelectB3dm(
+        request,
+        [&]() {
+            ++load_count;
+            return true;
+        },
+        [&](const osgb_utils::B3dmBuildRequest& options,
+            bool enable_ktx2_candidates,
+            std::string& glb,
+            osgb_utils::B3dmBounds& output_bounds) {
+            ++build_count;
+            assert(!options.enable_texture_compress);
+            assert(!options.enable_simplify);
+            assert(!options.enable_draco);
+            assert(options.enable_unlit);
+            assert(!enable_ktx2_candidates);
+            glb = make_minimal_valid_glb();
+            output_bounds = bounds;
+            return true;
+        },
+        result));
+    assert(load_count == 1);
+    assert(build_count == 1);
+    assert(result.choice == osgb_utils::B3dmCandidateChoice::Baseline);
+    assert(result.bounds.min == bounds.min);
+    assert(result.bounds.max == bounds.max);
+}
+
+void recovers_optimized_candidate_failures_to_valid_baseline() {
+    const osgb_utils::B3dmBuildRequest request{false, true, false, true};
+    const osgb_utils::B3dmBounds bounds{{-1.0, -1.0, -1.0},
+                                        {1.0, 1.0, 1.0}};
+    std::string expected_baseline;
+    assert(osgb_utils::WrapGlbAsB3dm(
+        make_minimal_valid_glb(), expected_baseline));
+
+    enum class Failure { ReturnFalse, Throw, InvalidGlb, Larger };
+    for (const Failure failure : {Failure::ReturnFalse, Failure::Throw,
+                                  Failure::InvalidGlb, Failure::Larger}) {
+        int build_count = 0;
+        osgb_utils::B3dmSelectionResult result;
+        assert(osgb_utils::BuildAndSelectB3dm(
+            request, []() { return true; },
+            [&](const osgb_utils::B3dmBuildRequest&, bool,
+                std::string& glb, osgb_utils::B3dmBounds& output_bounds) {
+                ++build_count;
+                output_bounds = bounds;
+                if (build_count == 1) {
+                    glb = make_minimal_valid_glb();
+                    return true;
+                }
+                if (failure == Failure::ReturnFalse) {
+                    return false;
+                }
+                if (failure == Failure::Throw) {
+                    throw std::runtime_error("optimized candidate failed");
+                }
+                glb = failure == Failure::InvalidGlb
+                          ? std::string("not a GLB")
+                          : make_larger_valid_glb();
+                return true;
+            },
+            result));
+        assert(build_count == 2);
+        assert(result.choice == osgb_utils::B3dmCandidateChoice::Baseline);
+        assert(result.bytes == expected_baseline);
+        assert(result.bounds.min == bounds.min);
+        assert(result.bounds.max == bounds.max);
+    }
+}
+
+void rejects_load_baseline_and_bounds_failures() {
+    const osgb_utils::B3dmBuildRequest request{true, false, false, true};
+    osgb_utils::B3dmSelectionResult result;
+    int build_count = 0;
+    assert(!osgb_utils::BuildAndSelectB3dm(
+        request, []() { return false; },
+        [&](const osgb_utils::B3dmBuildRequest&, bool, std::string&,
+            osgb_utils::B3dmBounds&) {
+            ++build_count;
+            return true;
+        },
+        result));
+    assert(build_count == 0);
+
+    assert(!osgb_utils::BuildAndSelectB3dm(
+        request, []() { return true; },
+        [](const osgb_utils::B3dmBuildRequest&, bool, std::string&,
+           osgb_utils::B3dmBounds&) { return false; },
+        result));
+
+    assert(!osgb_utils::BuildAndSelectB3dm(
+        request, []() { return true; },
+        [](const osgb_utils::B3dmBuildRequest&, bool, std::string& glb,
+           osgb_utils::B3dmBounds& bounds) {
+            glb = "invalid baseline";
+            bounds = {{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
+            return true;
+        },
+        result));
+
+    assert(!osgb_utils::BuildAndSelectB3dm(
+        request, []() { return true; },
+        [](const osgb_utils::B3dmBuildRequest&, bool, std::string& glb,
+           osgb_utils::B3dmBounds& bounds) {
+            glb = make_minimal_valid_glb();
+            bounds = {{2.0, 0.0, 0.0}, {1.0, 1.0, 1.0}};
+            return true;
+        },
+        result));
 }
 
 void rejects_corrupt_b3dm_and_embedded_glb_ranges() {
@@ -399,6 +623,11 @@ int main() {
     writes_little_endian_u32_without_alignment_assumptions();
     validates_glb_magic_and_declared_length();
     validates_b3dm_structure_and_selects_complete_candidates();
+    selects_complete_b3dm_bytes_and_preserves_baseline_bounds();
+    orchestrates_one_load_shared_capability_and_baseline_bounds();
+    skips_second_build_when_no_optimization_is_requested();
+    recovers_optimized_candidate_failures_to_valid_baseline();
+    rejects_load_baseline_and_bounds_failures();
     rejects_corrupt_b3dm_and_embedded_glb_ranges();
     rejects_malformed_json_and_duplicate_core_chunks();
     b3dm_wrapper_pads_inside_the_final_glb_chunk();

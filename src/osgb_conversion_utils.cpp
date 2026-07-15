@@ -337,6 +337,115 @@ B3dmCandidateChoice ChooseB3dmCandidate(
     return B3dmCandidateChoice::Optimized;
 }
 
+bool SelectCompleteB3dm(std::string baseline,
+                        std::string optimized,
+                        const B3dmBounds& baseline_bounds,
+                        B3dmSelectionResult& output) noexcept {
+    const B3dmCandidateChoice choice =
+        ChooseB3dmCandidate(baseline, optimized);
+    if (choice == B3dmCandidateChoice::InvalidBaseline) {
+        output = B3dmSelectionResult{};
+        return false;
+    }
+
+    B3dmSelectionResult selected;
+    selected.choice = choice;
+    // The baseline bounds are deliberately independent of the selected byte
+    // candidate. Optimizer-specific bounds must never shift the tile volume.
+    selected.bounds = baseline_bounds;
+    if (choice == B3dmCandidateChoice::Optimized) {
+        selected.bytes = std::move(optimized);
+    } else {
+        selected.bytes = std::move(baseline);
+    }
+    output = std::move(selected);
+    return true;
+}
+
+namespace {
+
+bool HasValidB3dmBounds(const B3dmBounds& bounds) noexcept {
+    for (std::size_t axis = 0; axis < bounds.min.size(); ++axis) {
+        if (!std::isfinite(bounds.min[axis]) ||
+            !std::isfinite(bounds.max[axis]) ||
+            bounds.min[axis] > bounds.max[axis]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool BuildAndSelectB3dm(const B3dmBuildRequest& request,
+                        const B3dmLoadCallback& load,
+                        const B3dmGlbBuildCallback& build_glb,
+                        B3dmSelectionResult& output) noexcept {
+    output = B3dmSelectionResult{};
+    if (!load || !build_glb) {
+        return false;
+    }
+
+    try {
+        // The callback owns the production LoadedOsgTile. Calling it only here
+        // makes a second OSGB read structurally impossible in this orchestration.
+        if (!load()) {
+            return false;
+        }
+    } catch (...) {
+        return false;
+    }
+
+    const B3dmBuildRequest baseline_options{
+        false, false, false, request.enable_unlit};
+    std::string baseline_glb;
+    B3dmBounds baseline_bounds;
+    try {
+        if (!build_glb(baseline_options, request.enable_texture_compress,
+                       baseline_glb, baseline_bounds)) {
+            return false;
+        }
+    } catch (...) {
+        return false;
+    }
+    if (!HasValidB3dmBounds(baseline_bounds)) {
+        return false;
+    }
+
+    std::string baseline_b3dm;
+    if (!WrapGlbAsB3dm(baseline_glb, baseline_b3dm)) {
+        return false;
+    }
+
+    const bool optimization_requested = request.enable_texture_compress ||
+                                        request.enable_simplify ||
+                                        request.enable_draco;
+    if (!optimization_requested) {
+        // Avoid even invoking the optimized builder when the user requested no
+        // optimization; the validated baseline can be moved out immediately.
+        return SelectCompleteB3dm(std::move(baseline_b3dm), {},
+                                  baseline_bounds, output);
+    }
+
+    std::string optimized_b3dm;
+    try {
+        std::string optimized_glb;
+        B3dmBounds ignored_optimized_bounds;
+        if (build_glb(request, request.enable_texture_compress,
+                      optimized_glb, ignored_optimized_bounds)) {
+            // Invalid GLB/B3DM is a candidate-local failure. Wrap clears its
+            // output on failure, allowing the shared selector to use baseline.
+            WrapGlbAsB3dm(optimized_glb, optimized_b3dm);
+        }
+    } catch (...) {
+        optimized_b3dm.clear();
+    }
+
+    return SelectCompleteB3dm(std::move(baseline_b3dm),
+                              std::move(optimized_b3dm),
+                              baseline_bounds, output);
+}
+
 std::string PercentEncodeUriPathSegment(std::string_view segment) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string encoded;

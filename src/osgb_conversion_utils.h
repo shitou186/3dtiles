@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -85,6 +87,56 @@ bool IsValidB3dm(std::string_view buffer) noexcept;
 B3dmCandidateChoice ChooseB3dmCandidate(
     std::string_view baseline,
     std::string_view optimized) noexcept;
+
+// Bounds accompany the baseline candidate because optimized accessors may be
+// quantized or simplified. Tileset placement must remain tied to the original
+// loaded geometry regardless of which complete B3DM byte string wins.
+struct B3dmBounds {
+    std::array<double, 3> min{};
+    std::array<double, 3> max{};
+};
+
+struct B3dmSelectionResult {
+    B3dmCandidateChoice choice = B3dmCandidateChoice::InvalidBaseline;
+    std::string bytes;
+    B3dmBounds bounds;
+};
+
+// Select only after both GLBs have been wrapped as complete, aligned B3DM
+// containers. An empty, invalid, or larger optimized candidate recovers to the
+// valid baseline. Inputs are accepted by value so the selected bytes can move
+// into the result without a second full-tile copy.
+bool SelectCompleteB3dm(std::string baseline,
+                        std::string optimized,
+                        const B3dmBounds& baseline_bounds,
+                        B3dmSelectionResult& output) noexcept;
+
+// Request options are also passed to each injected GLB build. The orchestration
+// seam forces all three optimization fields off for its mandatory baseline and
+// preserves the requested unlit policy for both candidates.
+struct B3dmBuildRequest {
+    bool enable_texture_compress = false;
+    bool enable_simplify = false;
+    bool enable_draco = false;
+    bool enable_unlit = true;
+};
+
+using B3dmLoadCallback = std::function<bool()>;
+using B3dmGlbBuildCallback = std::function<bool(
+    const B3dmBuildRequest& options,
+    bool enable_ktx2_candidates,
+    std::string& glb,
+    B3dmBounds& bounds)>;
+
+// Orchestrate one tile without depending on OSG. Production injects one loader
+// plus a builder that captures the same LoadedOsgTile and texture cache; tests
+// inject deterministic callbacks to verify calls, options, fallback and bounds.
+// Baseline failure is fatal. Every optimized failure is recoverable, and size
+// selection always compares complete validated B3DM containers.
+bool BuildAndSelectB3dm(const B3dmBuildRequest& request,
+                        const B3dmLoadCallback& load,
+                        const B3dmGlbBuildCallback& build_glb,
+                        B3dmSelectionResult& output) noexcept;
 
 // Encode one URI path segment byte-for-byte while leaving the disk name intact.
 std::string PercentEncodeUriPathSegment(std::string_view segment);

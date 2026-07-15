@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <mutex>
 #include <system_error>
+#include <unordered_map>
 
 // Add Basis Universal includes for KTX2 compression
 #include <basisu/encoder/basisu_comp.h>
@@ -509,6 +510,97 @@ struct MeshInfo
     std::vector<double> max;
 };
 
+struct GlbBuildOptions {
+    bool enable_texture_compress = false;
+    bool enable_simplify = false;
+    bool enable_draco = false;
+    bool enable_unlit = true;
+};
+
+struct LoadedOsgTile {
+    // The root owns all raw geometry, texture and image pointers below. Keep
+    // this ref_ptr alive until both candidates and the per-tile cache die.
+    osg::ref_ptr<osg::Node> root;
+    std::vector<osg::Geometry*> geometries;
+    std::vector<osg::Texture*> textures;
+    std::map<osg::Geometry*, osg::Texture*> texture_map;
+};
+
+using TextureCandidateCache =
+    std::unordered_map<const osg::Image*, TextureCandidateSet>;
+
+bool LoadOsgTile(const std::string& path, int node_type,
+                 LoadedOsgTile& output) {
+    output = LoadedOsgTile{};
+    vector<string> fileNames = {path};
+    const std::string parent_path = get_parent(path);
+
+    // Plugin diagnostics and the OSGB read belong to the loading phase. Both
+    // baseline and optimized serialization reuse this exact loaded scene.
+    static std::once_flag plugin_log_once;
+    std::call_once(plugin_log_once, []() {
+        log_osg_plugin_info();
+    });
+
+    osg::ref_ptr<osg::Node> root = osgDB::readNodeFiles(fileNames);
+    if (!root.valid()) {
+        return false;
+    }
+
+    InfoVisitor infoVisitor(parent_path, node_type == -1);
+    root->accept(infoVisitor);
+    const auto visitor_status = osgb_utils::StatusFromCoordinateVisitor(
+        infoVisitor.coordinate_conversion_failed);
+    if (osgb_utils::ShouldAbortConversion(visitor_status)) {
+        LOG_E("Coordinate conversion failed while loading GLB source %s",
+              path.c_str());
+        return false;
+    }
+    if (node_type == 2 || infoVisitor.geometry_array.empty()) {
+        infoVisitor.geometry_array = infoVisitor.other_geometry_array;
+        infoVisitor.texture_array = infoVisitor.other_texture_array;
+    }
+    if (infoVisitor.geometry_array.empty()) {
+        return false;
+    }
+
+    // Smoothing can update geometry state, therefore it runs once before the
+    // loaded arrays become immutable inputs to both candidate builds.
+    osgUtil::SmoothingVisitor smoothing_visitor;
+    root->accept(smoothing_visitor);
+
+    output.root = std::move(root);
+    output.geometries = std::move(infoVisitor.geometry_array);
+    output.textures.assign(infoVisitor.texture_array.begin(),
+                           infoVisitor.texture_array.end());
+    output.texture_map = std::move(infoVisitor.texture_map);
+    return true;
+}
+
+const TextureCandidateSet* GetTextureCandidates(
+    osg::Texture* texture,
+    bool enable_ktx2_candidates,
+    TextureCandidateCache& cache) {
+    if (!texture || texture->getNumImages() == 0 || !texture->getImage(0)) {
+        return nullptr;
+    }
+    const osg::Image* image = texture->getImage(0);
+    const auto cached = cache.find(image);
+    if (cached != cache.end()) {
+        return &cached->second;
+    }
+
+    // Candidate-generation capability is derived from the final tile request,
+    // not from the baseline's selection flags. Thus a baseline-first build
+    // caches both standard and KTX2 candidates when compression was requested,
+    // while still selecting only standard bytes below.
+    TextureCandidateSet candidates;
+    if (!BuildTextureCandidates(texture, enable_ktx2_candidates, candidates)) {
+        return nullptr;
+    }
+    return &cache.emplace(image, std::move(candidates)).first->second;
+}
+
 template<class T>
 void alignment_buffer(std::vector<T>& buf) {
     while (buf.size() % 8 != 0) {
@@ -532,38 +624,12 @@ tinygltf::Material make_color_material_osgb(double r, double g, double b) {
     return material;
 }
 
-bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, int node_type, bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true) {
-    vector<string> fileNames = { path };
-    std::string parent_path = get_parent(path);
-
-    // Log OSG plugin information on first call
-    static std::once_flag plugin_log_once;
-    std::call_once(plugin_log_once, []() {
-        log_osg_plugin_info();
-    });
-
-    osg::ref_ptr<osg::Node> root = osgDB::readNodeFiles(fileNames);
-    if (!root.valid()) {
-        return false;
-    }
-    InfoVisitor infoVisitor(parent_path, node_type == -1);
-    root->accept(infoVisitor);
-    const auto visitor_status = osgb_utils::StatusFromCoordinateVisitor(
-        infoVisitor.coordinate_conversion_failed);
-    if (osgb_utils::ShouldAbortConversion(visitor_status)) {
-        LOG_E("Coordinate conversion failed while building GLB for %s", path.c_str());
-        return false;
-    }
-    if (node_type == 2 || infoVisitor.geometry_array.empty()) {
-        infoVisitor.geometry_array = infoVisitor.other_geometry_array;
-        infoVisitor.texture_array = infoVisitor.other_texture_array;
-    }
-    if (infoVisitor.geometry_array.empty())
-        return false;
-
-    osgUtil::SmoothingVisitor sv;
-    root->accept(sv);
-
+bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
+                            std::string& glb_buff,
+                            MeshInfo& mesh_info,
+                            const GlbBuildOptions& options,
+                            bool enable_ktx2_candidates,
+                            TextureCandidateCache& texture_cache) {
     tinygltf::TinyGLTF gltf;
     tinygltf::Model model;
     tinygltf::Buffer buffer;
@@ -574,14 +640,14 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
     model.meshes.resize(1);
     int primitive_idx = 0;
     bool has_draco_mesh = false;
-    for (auto g : infoVisitor.geometry_array)
+    for (auto g : loaded.geometries)
     {
         if (!g->getVertexArray() || g->getVertexArray()->getDataSize() == 0)
             continue;
 
         bool geometry_draco_compressed = false;
         const osgb_gltf_writer::Options writer_options{
-            enable_meshopt, enable_draco};
+            options.enable_simplify, options.enable_draco};
         if (!osgb_gltf_writer::WriteGeometry(
                 *g, osgState, writer_options,
                 geometry_draco_compressed)) {
@@ -589,17 +655,20 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
         }
         has_draco_mesh = has_draco_mesh || geometry_draco_compressed;
         // update primitive material index
-        if (infoVisitor.texture_array.size())
+        if (!loaded.textures.empty())
         {
             // Check if geometry still has valid primitive sets after simplification
             if (g->getNumPrimitiveSets() > 0) {
                 for (unsigned int k = 0; k < g->getNumPrimitiveSets(); k++)
                 {
-                    auto tex = infoVisitor.texture_map[g];
+                    const auto mapped_texture = loaded.texture_map.find(g);
+                    auto tex = mapped_texture == loaded.texture_map.end()
+                                   ? nullptr
+                                   : mapped_texture->second;
                     // if hava texture
                     if (tex)
                     {
-                        for (auto texture : infoVisitor.texture_array)
+                        for (auto texture : loaded.textures)
                         {
                             model.meshes[0].primitives[primitive_idx].material++;
                             if (tex == texture)
@@ -631,35 +700,40 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
     std::vector<bool> image_is_ktx2;
     // image
     {
-        for (auto tex : infoVisitor.texture_array)
+        for (auto tex : loaded.textures)
         {
             unsigned buffer_start = buffer.data.size();
 
-            // Process texture using our mesh processor
-            std::vector<unsigned char> image_data;
-            std::string mime_type;
-            if (!::process_texture(tex, image_data, mime_type, enable_texture_compress)) {
+            const TextureCandidateSet* candidates = GetTextureCandidates(
+                tex, enable_ktx2_candidates, texture_cache);
+            if (!candidates) {
                 // Silently inserting a white placeholder hides corrupt or
                 // unsupported input and shifts texture/image indices.  Fail the
                 // tile conversion instead so the caller can report the source.
                 LOG_E("Failed to encode an OSGB texture");
                 return false;
             }
+            // Baseline always chooses the portable representation. Optimized
+            // construction may choose the selected KTX2 candidate, but both
+            // read the same cache entry created during the first build.
+            const EncodedTexture& encoded = options.enable_texture_compress
+                                                ? candidates->selected
+                                                : candidates->standard;
 
-            buffer.data.insert(buffer.data.end(), image_data.begin(), image_data.end());
+            buffer.data.insert(buffer.data.end(), encoded.data.begin(), encoded.data.end());
 
             tinygltf::Image image;
-            image.mimeType = mime_type;
+            image.mimeType = encoded.mime_type;
             image.bufferView = model.bufferViews.size();
             model.images.push_back(image);
-            image_is_ktx2.push_back(mime_type == "image/ktx2");
+            image_is_ktx2.push_back(encoded.mime_type == "image/ktx2");
 
             tinygltf::BufferView bfv;
             bfv.buffer = 0;
             bfv.byteOffset = buffer_start;
             // Padding belongs between buffer views, not inside the encoded
             // image's byteLength; image decoders must receive exact file bytes.
-            bfv.byteLength = image_data.size();
+            bfv.byteLength = encoded.data.size();
             model.bufferViews.push_back(bfv);
             alignment_buffer(buffer.data);
         }
@@ -687,7 +761,7 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
         model.samplers = { sample };
     }
     // use KHR_materials_unlit
-    if (enable_unlit) {
+    if (options.enable_unlit) {
         model.extensionsRequired.push_back("KHR_materials_unlit");
         model.extensionsUsed.push_back("KHR_materials_unlit");
     }
@@ -707,10 +781,10 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
         model.extensionsUsed.push_back("KHR_draco_mesh_compression");
     }
 
-    for (int i = 0 ; i < infoVisitor.texture_array.size(); i++)
+    for (std::size_t i = 0; i < loaded.textures.size(); ++i)
     {
         tinygltf::Material mat = make_color_material_osgb(1.0, 1.0, 1.0);
-        if (enable_unlit) {
+        if (options.enable_unlit) {
             mat.extensions["KHR_materials_unlit"] = tinygltf::Value(tinygltf::Value::Object());
         }
         mat.pbrMetallicRoughness.baseColorTexture.index = i;
@@ -722,7 +796,7 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
     // texture
     {
         int texture_index = 0;
-        for (auto tex : infoVisitor.texture_array)
+        for (auto tex : loaded.textures)
         {
             tinygltf::Texture texture;
             texture.sampler = 0;
@@ -773,17 +847,75 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff, MeshInfo& mesh_info, 
     return osgb_utils::IsValidGlb(glb_buff);
 }
 
-bool osgb2b3dm_buf(std::string path, std::string& b3dm_buf, TileBox& tile_box, int node_type, bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true)
-{
-    std::string glb_buf;
-    MeshInfo minfo;
-    if (!osgb2glb_buf(path, glb_buf, minfo, node_type, enable_texture_compress,
-                      enable_meshopt, enable_draco, enable_unlit)) {
+// Standalone OSGB-to-GLB conversion still has one candidate, but it shares the
+// same one-load builder used by the guarded B3DM path below.
+bool osgb2glb_buf(std::string path, std::string& glb_buff,
+                  MeshInfo& mesh_info, int node_type,
+                  bool enable_texture_compress = false,
+                  bool enable_meshopt = false,
+                  bool enable_draco = false,
+                  bool enable_unlit = true) {
+    LoadedOsgTile loaded;
+    if (!LoadOsgTile(path, node_type, loaded)) {
         return false;
     }
-    tile_box.max = minfo.max;
-    tile_box.min = minfo.min;
-    return osgb_utils::BuildB3dmFromGlb(glb_buf, b3dm_buf);
+    TextureCandidateCache texture_cache;
+    const GlbBuildOptions options{enable_texture_compress, enable_meshopt,
+                                  enable_draco, enable_unlit};
+    return BuildGlbFromLoadedTile(
+        loaded, glb_buff, mesh_info, options, enable_texture_compress,
+        texture_cache);
+}
+
+bool osgb2b3dm_buf(std::string path, std::string& b3dm_buf, TileBox& tile_box, int node_type, bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true)
+{
+    b3dm_buf.clear();
+    LoadedOsgTile loaded;
+    // Cache lifetime is deliberately scoped to this tile. Its osg::Image keys
+    // remain valid because loaded.root outlives both candidate builds.
+    TextureCandidateCache texture_cache;
+    const osgb_utils::B3dmBuildRequest request{
+        enable_texture_compress, enable_meshopt, enable_draco, enable_unlit};
+
+    const osgb_utils::B3dmLoadCallback load = [&]() {
+        return LoadOsgTile(path, node_type, loaded);
+    };
+    const osgb_utils::B3dmGlbBuildCallback build_glb =
+        [&](const osgb_utils::B3dmBuildRequest& candidate_options,
+            bool enable_ktx2_candidates,
+            std::string& glb,
+            osgb_utils::B3dmBounds& bounds) {
+            const GlbBuildOptions internal_options{
+                candidate_options.enable_texture_compress,
+                candidate_options.enable_simplify,
+                candidate_options.enable_draco,
+                candidate_options.enable_unlit};
+            MeshInfo mesh_info;
+            if (!BuildGlbFromLoadedTile(
+                    loaded, glb, mesh_info, internal_options,
+                    enable_ktx2_candidates, texture_cache) ||
+                mesh_info.min.size() != 3 || mesh_info.max.size() != 3) {
+                return false;
+            }
+            bounds.min = {mesh_info.min[0], mesh_info.min[1], mesh_info.min[2]};
+            bounds.max = {mesh_info.max[0], mesh_info.max[1], mesh_info.max[2]};
+            return true;
+        };
+
+    osgb_utils::B3dmSelectionResult selection;
+    // Production uses the same tested orchestration seam: the load lambda owns
+    // one scene and the build lambda captures one cache shared by both builds.
+    if (!osgb_utils::BuildAndSelectB3dm(
+            request, load, build_glb, selection)) {
+        return false;
+    }
+
+    // Even when optimized bytes win, bounding volume comes exclusively from
+    // the baseline MeshInfo captured before simplification/quantization.
+    tile_box.min.assign(selection.bounds.min.begin(), selection.bounds.min.end());
+    tile_box.max.assign(selection.bounds.max.begin(), selection.bounds.max.end());
+    b3dm_buf = std::move(selection.bytes);
+    return true;
 }
 
 std::vector<double> convert_bbox(TileBox tile) {
