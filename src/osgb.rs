@@ -15,6 +15,129 @@ use crate::osgb_utils::{
     decode_json_bytes, path_to_utf8, relative_tileset_uri, validate_error_scale,
 };
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CompressionStats {
+    // Field order is part of the FFI contract with CompressionStatsC.
+    baseline_b3dm_bytes: u64,
+    final_b3dm_bytes: u64,
+    peak_candidate_bytes: u64,
+    tiles_total: u64,
+    tiles_optimized: u64,
+    tiles_baseline_fallback: u64,
+    primitives_total: u64,
+    topologies_converted: u64,
+    simplify_attempted: u64,
+    simplify_adopted: u64,
+    draco_attempted: u64,
+    draco_adopted: u64,
+    draco_unsupported: u64,
+    draco_invalid: u64,
+    draco_encode_failed: u64,
+    draco_no_size_benefit: u64,
+    jpeg_count: u64,
+    jpeg_bytes: u64,
+    png_count: u64,
+    png_bytes: u64,
+    ktx2_count: u64,
+    ktx2_bytes: u64,
+    estimated_standard_texture_bytes: u64,
+    estimated_selected_texture_bytes: u64,
+}
+
+impl CompressionStats {
+    fn merge_from(&mut self, other: Self) {
+        macro_rules! merge {
+            ($field:ident) => {
+                self.$field = self.$field.saturating_add(other.$field);
+            };
+        }
+        merge!(baseline_b3dm_bytes);
+        merge!(final_b3dm_bytes);
+        self.peak_candidate_bytes =
+            self.peak_candidate_bytes.max(other.peak_candidate_bytes);
+        merge!(tiles_total);
+        merge!(tiles_optimized);
+        merge!(tiles_baseline_fallback);
+        merge!(primitives_total);
+        merge!(topologies_converted);
+        merge!(simplify_attempted);
+        merge!(simplify_adopted);
+        merge!(draco_attempted);
+        merge!(draco_adopted);
+        merge!(draco_unsupported);
+        merge!(draco_invalid);
+        merge!(draco_encode_failed);
+        merge!(draco_no_size_benefit);
+        merge!(jpeg_count);
+        merge!(jpeg_bytes);
+        merge!(png_count);
+        merge!(png_bytes);
+        merge!(ktx2_count);
+        merge!(ktx2_bytes);
+        merge!(estimated_standard_texture_bytes);
+        merge!(estimated_selected_texture_bytes);
+    }
+}
+#[derive(Debug, Default)]
+struct CompressionStatsAccumulator {
+    stats: CompressionStats,
+    first_error: Option<String>,
+}
+
+impl CompressionStatsAccumulator {
+    fn observe(&mut self, stats: CompressionStats, error: &Option<String>) {
+        // Receiver-thread ownership makes this merge deterministic and avoids
+        // atomics. Error workers still contribute the partial C++ stats that
+        // the RAII FFI guard exported before returning null.
+        self.stats.merge_from(stats);
+        if self.first_error.is_none() {
+            self.first_error = error.clone();
+        }
+    }
+}
+
+fn log_compression_summary(stats: &CompressionStats, elapsed: std::time::Duration) {
+    let saved_bytes = stats
+        .baseline_b3dm_bytes
+        .saturating_sub(stats.final_b3dm_bytes);
+    let saved_percent = if stats.baseline_b3dm_bytes == 0 {
+        0.0
+    } else {
+        saved_bytes as f64 * 100.0 / stats.baseline_b3dm_bytes as f64
+    };
+    info!(
+        "OSGB compression summary: baseline={} bytes, final={} bytes, saved={} bytes ({:.2}%); tiles total={}, optimized={}, baseline_fallback={}; primitives={}, topologies_converted={}; simplify attempted={}, adopted={}; Draco attempted={}, adopted={}, unsupported={}, invalid={}, encode_failed={}, no_size_benefit={}; textures JPEG={} ({} bytes), PNG={} ({} bytes), KTX2={} ({} bytes); peak baseline+optimized complete candidates={} bytes; estimated texture memory standard={} bytes, selected={} bytes; elapsed={:.3}s",
+        stats.baseline_b3dm_bytes,
+        stats.final_b3dm_bytes,
+        saved_bytes,
+        saved_percent,
+        stats.tiles_total,
+        stats.tiles_optimized,
+        stats.tiles_baseline_fallback,
+        stats.primitives_total,
+        stats.topologies_converted,
+        stats.simplify_attempted,
+        stats.simplify_adopted,
+        stats.draco_attempted,
+        stats.draco_adopted,
+        stats.draco_unsupported,
+        stats.draco_invalid,
+        stats.draco_encode_failed,
+        stats.draco_no_size_benefit,
+        stats.jpeg_count,
+        stats.jpeg_bytes,
+        stats.png_count,
+        stats.png_bytes,
+        stats.ktx2_count,
+        stats.ktx2_bytes,
+        stats.peak_candidate_bytes,
+        stats.estimated_standard_texture_bytes,
+        stats.estimated_selected_texture_bytes,
+        elapsed.as_secs_f64(),
+    );
+}
+
 extern "C" {
 
     fn osgb23dtile_path(
@@ -31,6 +154,7 @@ extern "C" {
         enable_unlit: bool,
         skip_missing: bool,
         error_scale: f64,
+        stats: *mut CompressionStats,
     ) -> *mut libc::c_void;
 
     pub fn osgb2glb(name_in: *const u8, name_out: *const u8) -> bool;
@@ -64,6 +188,7 @@ struct TileResult {
     json: String,
     path: String,
     box_v: Vec<f64>,
+    stats: CompressionStats,
     error: Option<String>,
 }
 
@@ -90,6 +215,7 @@ pub fn osgb_batch_convert(
     error_scale: f64,
 ) -> Result<(), Box<dyn Error>> {
     use std::fs::File;
+    let batch_started = std::time::Instant::now();
     use std::io::prelude::*;
     use std::sync::mpsc::channel;
 
@@ -166,6 +292,7 @@ pub fn osgb_batch_convert(
     osgb_dir_pair
         .into_par_iter()
         .map(|info| unsafe {
+            let mut stats = CompressionStats::default();
             let mut root_box = vec![0f64; 6];
             let mut json_buf = vec![];
             let mut json_len = 0i32;
@@ -185,6 +312,7 @@ pub fn osgb_batch_convert(
                 enable_unlit,
                 skip_missing,
                 error_scale,
+                (&mut stats) as *mut CompressionStats,
             );
             let (json, conversion_error) = if out_ptr.is_null() {
                 let message = format!("failed: {}", info.in_dir);
@@ -219,6 +347,7 @@ pub fn osgb_batch_convert(
                 json,
                 box_v: root_box,
                 error: conversion_error,
+                stats,
             };
             info.sender.send(t).unwrap();
         })
@@ -226,19 +355,21 @@ pub fn osgb_batch_convert(
 
     // merge and root
     let mut tile_array = vec![];
-    let mut first_conversion_error = None;
+    let mut stats_accumulator = CompressionStatsAccumulator::default();
     for _ in 0..task_count {
         let t = receiver
             .recv()
             .map_err(|error| format!("OSGB worker result channel closed unexpectedly: {error}"))?;
-        if first_conversion_error.is_none() {
-            first_conversion_error = t.error.clone();
-        }
+        // Production uses the same accumulator seam as the focused test. Both
+        // successful and failed workers are observed before the outer error
+        // policy decides whether tileset assembly may continue.
+        stats_accumulator.observe(t.stats, &t.error);
         if t.error.is_none() && !t.json.is_empty() {
             tile_array.push(t);
         }
     }
-    if let Some(message) = first_conversion_error {
+    log_compression_summary(&stats_accumulator.stats, batch_started.elapsed());
+    if let Some(message) = stats_accumulator.first_error {
         return Err(message.into());
     }
     if tile_array.is_empty() {
@@ -390,10 +521,166 @@ fn box_to_tileset_box(box_v: &Vec<f64>) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::osgb_batch_convert;
+    use super::{
+        osgb_batch_convert, CompressionStats, CompressionStatsAccumulator,
+    };
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn compression_stats_layout_and_merge_are_stable() {
+        assert_eq!(
+            std::mem::size_of::<CompressionStats>(),
+            24 * std::mem::size_of::<u64>()
+        );
+        macro_rules! assert_offset {
+            ($field:ident, $ordinal:expr) => {
+                assert_eq!(
+                    std::mem::offset_of!(CompressionStats, $field),
+                    $ordinal * std::mem::size_of::<u64>()
+                );
+            };
+        }
+        assert_offset!(baseline_b3dm_bytes, 0);
+        assert_offset!(final_b3dm_bytes, 1);
+        assert_offset!(peak_candidate_bytes, 2);
+        assert_offset!(tiles_total, 3);
+        assert_offset!(tiles_optimized, 4);
+        assert_offset!(tiles_baseline_fallback, 5);
+        assert_offset!(primitives_total, 6);
+        assert_offset!(topologies_converted, 7);
+        assert_offset!(simplify_attempted, 8);
+        assert_offset!(simplify_adopted, 9);
+        assert_offset!(draco_attempted, 10);
+        assert_offset!(draco_adopted, 11);
+        assert_offset!(draco_unsupported, 12);
+        assert_offset!(draco_invalid, 13);
+        assert_offset!(draco_encode_failed, 14);
+        assert_offset!(draco_no_size_benefit, 15);
+        assert_offset!(jpeg_count, 16);
+        assert_offset!(jpeg_bytes, 17);
+        assert_offset!(png_count, 18);
+        assert_offset!(png_bytes, 19);
+        assert_offset!(ktx2_count, 20);
+        assert_offset!(ktx2_bytes, 21);
+        assert_offset!(estimated_standard_texture_bytes, 22);
+        assert_offset!(estimated_selected_texture_bytes, 23);
+
+        let mut total = CompressionStats::default();
+        let mut first = CompressionStats::default();
+        let mut second = CompressionStats::default();
+        macro_rules! set_stat {
+            ($field:ident, $ordinal:expr) => {
+                first.$field = $ordinal;
+                second.$field = $ordinal * 10;
+            };
+        }
+        set_stat!(baseline_b3dm_bytes, 1);
+        set_stat!(final_b3dm_bytes, 2);
+        first.peak_candidate_bytes = 1_000;
+        second.peak_candidate_bytes = 900;
+        set_stat!(tiles_total, 4);
+        set_stat!(tiles_optimized, 5);
+        set_stat!(tiles_baseline_fallback, 6);
+        set_stat!(primitives_total, 7);
+        set_stat!(topologies_converted, 8);
+        set_stat!(simplify_attempted, 9);
+        set_stat!(simplify_adopted, 10);
+        set_stat!(draco_attempted, 11);
+        set_stat!(draco_adopted, 12);
+        set_stat!(draco_unsupported, 13);
+        set_stat!(draco_invalid, 14);
+        set_stat!(draco_encode_failed, 15);
+        set_stat!(draco_no_size_benefit, 16);
+        set_stat!(jpeg_count, 17);
+        set_stat!(jpeg_bytes, 18);
+        set_stat!(png_count, 19);
+        set_stat!(png_bytes, 20);
+        set_stat!(ktx2_count, 21);
+        set_stat!(ktx2_bytes, 22);
+        set_stat!(estimated_standard_texture_bytes, 23);
+        set_stat!(estimated_selected_texture_bytes, 24);
+
+        total.merge_from(first);
+        total.merge_from(second);
+        macro_rules! assert_sum {
+            ($field:ident, $ordinal:expr) => {
+                assert_eq!(total.$field, $ordinal * 11);
+            };
+        }
+        assert_sum!(baseline_b3dm_bytes, 1);
+        assert_sum!(final_b3dm_bytes, 2);
+        assert_eq!(total.peak_candidate_bytes, 1_000);
+        assert_sum!(tiles_total, 4);
+        assert_sum!(tiles_optimized, 5);
+        assert_sum!(tiles_baseline_fallback, 6);
+        assert_sum!(primitives_total, 7);
+        assert_sum!(topologies_converted, 8);
+        assert_sum!(simplify_attempted, 9);
+        assert_sum!(simplify_adopted, 10);
+        assert_sum!(draco_attempted, 11);
+        assert_sum!(draco_adopted, 12);
+        assert_sum!(draco_unsupported, 13);
+        assert_sum!(draco_invalid, 14);
+        assert_sum!(draco_encode_failed, 15);
+        assert_sum!(draco_no_size_benefit, 16);
+        assert_sum!(jpeg_count, 17);
+        assert_sum!(jpeg_bytes, 18);
+        assert_sum!(png_count, 19);
+        assert_sum!(png_bytes, 20);
+        assert_sum!(ktx2_count, 21);
+        assert_sum!(ktx2_bytes, 22);
+        assert_sum!(estimated_standard_texture_bytes, 23);
+        assert_sum!(estimated_selected_texture_bytes, 24);
+
+        let mut saturated = CompressionStats {
+            baseline_b3dm_bytes: u64::MAX - 1,
+            ..CompressionStats::default()
+        };
+        saturated.merge_from(CompressionStats {
+            baseline_b3dm_bytes: 2,
+            ..CompressionStats::default()
+        });
+        assert_eq!(saturated.baseline_b3dm_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn compression_stats_accumulator_merges_all_workers_and_keeps_first_error() {
+        let mut accumulator = CompressionStatsAccumulator::default();
+        accumulator.observe(
+            CompressionStats {
+                tiles_total: 1,
+                baseline_b3dm_bytes: 100,
+                ..CompressionStats::default()
+            },
+            &None,
+        );
+        accumulator.observe(
+            CompressionStats {
+                tiles_total: 2,
+                final_b3dm_bytes: 60,
+                ..CompressionStats::default()
+            },
+            &Some("first worker error".to_string()),
+        );
+        accumulator.observe(
+            CompressionStats {
+                tiles_total: 4,
+                peak_candidate_bytes: 900,
+                ..CompressionStats::default()
+            },
+            &Some("later worker error".to_string()),
+        );
+
+        assert_eq!(accumulator.stats.tiles_total, 7);
+        assert_eq!(accumulator.stats.baseline_b3dm_bytes, 100);
+        assert_eq!(accumulator.stats.final_b3dm_bytes, 60);
+        assert_eq!(accumulator.stats.peak_candidate_bytes, 900);
+        assert_eq!(
+            accumulator.first_error.as_deref(),
+            Some("first worker error")
+        );
+    }
     fn missing_top_level_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)

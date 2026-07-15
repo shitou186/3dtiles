@@ -1,8 +1,10 @@
 #include "osgb_conversion_utils.h"
+#include "compression_stats.h"
 #include "tiny_gltf.h"
 
 #include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -12,6 +14,210 @@
 
 namespace {
 
+void compression_stats_layout_and_merge_are_stable() {
+    static_assert(sizeof(CompressionStatsC) == 24 * sizeof(std::uint64_t));
+#define ASSERT_STATS_OFFSET(field, ordinal) \
+    static_assert(offsetof(CompressionStatsC, field) == \
+                  ordinal * sizeof(std::uint64_t))
+    ASSERT_STATS_OFFSET(baseline_b3dm_bytes, 0);
+    ASSERT_STATS_OFFSET(final_b3dm_bytes, 1);
+    ASSERT_STATS_OFFSET(peak_candidate_bytes, 2);
+    ASSERT_STATS_OFFSET(tiles_total, 3);
+    ASSERT_STATS_OFFSET(tiles_optimized, 4);
+    ASSERT_STATS_OFFSET(tiles_baseline_fallback, 5);
+    ASSERT_STATS_OFFSET(primitives_total, 6);
+    ASSERT_STATS_OFFSET(topologies_converted, 7);
+    ASSERT_STATS_OFFSET(simplify_attempted, 8);
+    ASSERT_STATS_OFFSET(simplify_adopted, 9);
+    ASSERT_STATS_OFFSET(draco_attempted, 10);
+    ASSERT_STATS_OFFSET(draco_adopted, 11);
+    ASSERT_STATS_OFFSET(draco_unsupported, 12);
+    ASSERT_STATS_OFFSET(draco_invalid, 13);
+    ASSERT_STATS_OFFSET(draco_encode_failed, 14);
+    ASSERT_STATS_OFFSET(draco_no_size_benefit, 15);
+    ASSERT_STATS_OFFSET(jpeg_count, 16);
+    ASSERT_STATS_OFFSET(jpeg_bytes, 17);
+    ASSERT_STATS_OFFSET(png_count, 18);
+    ASSERT_STATS_OFFSET(png_bytes, 19);
+    ASSERT_STATS_OFFSET(ktx2_count, 20);
+    ASSERT_STATS_OFFSET(ktx2_bytes, 21);
+    ASSERT_STATS_OFFSET(estimated_standard_texture_bytes, 22);
+    ASSERT_STATS_OFFSET(estimated_selected_texture_bytes, 23);
+#undef ASSERT_STATS_OFFSET
+
+    CompressionStatsC total{};
+    CompressionStatsC first{};
+    CompressionStatsC second{};
+#define SET_STATS_FIELD(field, ordinal) \
+    first.field = ordinal;              \
+    second.field = ordinal * 10
+    SET_STATS_FIELD(baseline_b3dm_bytes, 1);
+    SET_STATS_FIELD(final_b3dm_bytes, 2);
+    first.peak_candidate_bytes = 1000;
+    second.peak_candidate_bytes = 900;
+    SET_STATS_FIELD(tiles_total, 4);
+    SET_STATS_FIELD(tiles_optimized, 5);
+    SET_STATS_FIELD(tiles_baseline_fallback, 6);
+    SET_STATS_FIELD(primitives_total, 7);
+    SET_STATS_FIELD(topologies_converted, 8);
+    SET_STATS_FIELD(simplify_attempted, 9);
+    SET_STATS_FIELD(simplify_adopted, 10);
+    SET_STATS_FIELD(draco_attempted, 11);
+    SET_STATS_FIELD(draco_adopted, 12);
+    SET_STATS_FIELD(draco_unsupported, 13);
+    SET_STATS_FIELD(draco_invalid, 14);
+    SET_STATS_FIELD(draco_encode_failed, 15);
+    SET_STATS_FIELD(draco_no_size_benefit, 16);
+    SET_STATS_FIELD(jpeg_count, 17);
+    SET_STATS_FIELD(jpeg_bytes, 18);
+    SET_STATS_FIELD(png_count, 19);
+    SET_STATS_FIELD(png_bytes, 20);
+    SET_STATS_FIELD(ktx2_count, 21);
+    SET_STATS_FIELD(ktx2_bytes, 22);
+    SET_STATS_FIELD(estimated_standard_texture_bytes, 23);
+    SET_STATS_FIELD(estimated_selected_texture_bytes, 24);
+#undef SET_STATS_FIELD
+
+    total.MergeFrom(first);
+    total.MergeFrom(second);
+#define ASSERT_STATS_SUM(field, ordinal) assert(total.field == ordinal * 11)
+    ASSERT_STATS_SUM(baseline_b3dm_bytes, 1);
+    ASSERT_STATS_SUM(final_b3dm_bytes, 2);
+    assert(total.peak_candidate_bytes == 1000);
+    ASSERT_STATS_SUM(tiles_total, 4);
+    ASSERT_STATS_SUM(tiles_optimized, 5);
+    ASSERT_STATS_SUM(tiles_baseline_fallback, 6);
+    ASSERT_STATS_SUM(primitives_total, 7);
+    ASSERT_STATS_SUM(topologies_converted, 8);
+    ASSERT_STATS_SUM(simplify_attempted, 9);
+    ASSERT_STATS_SUM(simplify_adopted, 10);
+    ASSERT_STATS_SUM(draco_attempted, 11);
+    ASSERT_STATS_SUM(draco_adopted, 12);
+    ASSERT_STATS_SUM(draco_unsupported, 13);
+    ASSERT_STATS_SUM(draco_invalid, 14);
+    ASSERT_STATS_SUM(draco_encode_failed, 15);
+    ASSERT_STATS_SUM(draco_no_size_benefit, 16);
+    ASSERT_STATS_SUM(jpeg_count, 17);
+    ASSERT_STATS_SUM(jpeg_bytes, 18);
+    ASSERT_STATS_SUM(png_count, 19);
+    ASSERT_STATS_SUM(png_bytes, 20);
+    ASSERT_STATS_SUM(ktx2_count, 21);
+    ASSERT_STATS_SUM(ktx2_bytes, 22);
+    ASSERT_STATS_SUM(estimated_standard_texture_bytes, 23);
+    ASSERT_STATS_SUM(estimated_selected_texture_bytes, 24);
+#undef ASSERT_STATS_SUM
+
+    CompressionStatsC saturated{};
+    saturated.baseline_b3dm_bytes =
+        std::numeric_limits<std::uint64_t>::max() - 1;
+    CompressionStatsC increment{};
+    increment.baseline_b3dm_bytes = 2;
+    saturated.MergeFrom(increment);
+    assert(saturated.baseline_b3dm_bytes ==
+           std::numeric_limits<std::uint64_t>::max());
+}
+void final_tile_stats_follow_complete_candidate_selection() {
+    CompressionStatsC baseline{};
+    baseline.primitives_total = 10;
+    baseline.topologies_converted = 11;
+    baseline.simplify_adopted = 12;
+    baseline.draco_adopted = 13;
+    baseline.jpeg_count = 14;
+    baseline.jpeg_bytes = 15;
+    baseline.estimated_standard_texture_bytes = 16;
+    baseline.estimated_selected_texture_bytes = 17;
+
+    CompressionStatsC optimized{};
+    optimized.primitives_total = 20;
+    optimized.topologies_converted = 21;
+    optimized.simplify_attempted = 22;
+    optimized.simplify_adopted = 23;
+    optimized.draco_attempted = 24;
+    optimized.draco_adopted = 25;
+    optimized.draco_unsupported = 26;
+    optimized.draco_invalid = 27;
+    optimized.draco_encode_failed = 28;
+    optimized.draco_no_size_benefit = 29;
+    optimized.ktx2_count = 30;
+    optimized.ktx2_bytes = 31;
+    optimized.estimated_standard_texture_bytes = 32;
+    optimized.estimated_selected_texture_bytes = 33;
+
+    const CompressionStatsC selected = BuildFinalTileCompressionStats(
+        baseline, optimized, 1000, 600, true,
+        CompressionCandidateChoiceC::Optimized);
+    assert(selected.baseline_b3dm_bytes == 1000);
+    assert(selected.final_b3dm_bytes == 600);
+    assert(selected.peak_candidate_bytes == 1600);
+    assert(selected.tiles_total == 1);
+    assert(selected.tiles_optimized == 1);
+    assert(selected.tiles_baseline_fallback == 0);
+    assert(selected.primitives_total == 20);
+    assert(selected.simplify_adopted == 23);
+    assert(selected.draco_adopted == 25);
+    assert(selected.ktx2_count == 30);
+    assert(selected.jpeg_count == 0);
+    assert(selected.estimated_selected_texture_bytes == 33);
+    assert(selected.simplify_attempted == 22);
+    assert(selected.draco_attempted == 24);
+    assert(selected.draco_encode_failed == 28);
+
+    const CompressionStatsC fallback = BuildFinalTileCompressionStats(
+        baseline, optimized, 1000, 1200, true,
+        CompressionCandidateChoiceC::Baseline);
+    assert(fallback.final_b3dm_bytes == 1000);
+    assert(fallback.peak_candidate_bytes == 2200);
+    assert(fallback.tiles_optimized == 0);
+    assert(fallback.tiles_baseline_fallback == 1);
+    assert(fallback.primitives_total == 10);
+    assert(fallback.simplify_adopted == 12);
+    assert(fallback.draco_adopted == 13);
+    assert(fallback.jpeg_count == 14);
+    assert(fallback.ktx2_count == 0);
+    assert(fallback.estimated_selected_texture_bytes == 17);
+    assert(fallback.simplify_attempted == 22);
+    assert(fallback.draco_attempted == 24);
+    assert(fallback.draco_unsupported == 26);
+    assert(fallback.draco_invalid == 27);
+    assert(fallback.draco_no_size_benefit == 29);
+
+    const CompressionStatsC failed_optimized = BuildFinalTileCompressionStats(
+        baseline, optimized, 1000, 0, true,
+        CompressionCandidateChoiceC::Optimized);
+    assert(failed_optimized.final_b3dm_bytes == 1000);
+    assert(failed_optimized.peak_candidate_bytes == 1000);
+    assert(failed_optimized.tiles_baseline_fallback == 1);
+    assert(failed_optimized.jpeg_count == 14);
+    assert(failed_optimized.ktx2_count == 0);
+    assert(failed_optimized.draco_attempted == 24);
+}
+
+void stats_commit_and_export_seams_cover_failure_paths() {
+    CompressionStatsC call{};
+    CompressionStatsC tile{};
+    tile.tiles_total = 1;
+    tile.final_b3dm_bytes = 50;
+    MergeTileStatsAfterWrite(call, tile, false);
+    assert(call.tiles_total == 0);
+    MergeTileStatsAfterWrite(call, tile, true);
+    assert(call.tiles_total == 1);
+    assert(call.final_b3dm_bytes == 50);
+
+    CompressionStatsC local{};
+    local.tiles_total = 7;
+    CompressionStatsC normal_output{};
+    { CompressionStatsExportGuard guard(&normal_output, local); }
+    assert(normal_output.tiles_total == 7);
+
+    CompressionStatsC exceptional_output{};
+    try {
+        CompressionStatsExportGuard guard(&exceptional_output, local);
+        throw std::runtime_error("test unwind");
+    } catch (const std::runtime_error&) {
+    }
+    assert(exceptional_output.tiles_total == 7);
+    { CompressionStatsExportGuard guard(nullptr, local); }
+}
 void append_le32(std::string& buffer, std::uint32_t value) {
     const std::size_t offset = buffer.size();
     buffer.resize(offset + 4, '\0');
@@ -614,6 +820,9 @@ void rejects_textured_material_without_required_texcoords() {
 } // namespace
 
 int main() {
+    compression_stats_layout_and_merge_are_stable();
+    final_tile_stats_follow_complete_candidate_selection();
+    stats_commit_and_export_seams_cover_failure_paths();
     root_coordinate_failure_is_fatal();
     nested_coordinate_failure_overrides_parent_success();
     pruned_child_is_not_a_coordinate_failure();

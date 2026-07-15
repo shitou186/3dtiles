@@ -29,6 +29,7 @@
 #include "mesh_processor.h"
 #include "gltf_validation.h"
 #include "osgb_gltf_writer.h"
+#include "compression_stats.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -526,6 +527,19 @@ struct LoadedOsgTile {
     std::map<osg::Geometry*, osg::Texture*> texture_map;
 };
 
+std::uint64_t ToStatBytes(std::size_t value) noexcept {
+    if constexpr (sizeof(std::size_t) > sizeof(std::uint64_t)) {
+        if (value > std::numeric_limits<std::uint64_t>::max()) {
+            return std::numeric_limits<std::uint64_t>::max();
+        }
+    }
+    return static_cast<std::uint64_t>(value);
+}
+
+void AddStat(std::uint64_t& target, std::uint64_t value) noexcept {
+    target = CompressionStatsC::SaturatingAdd(target, value);
+}
+
 using TextureCandidateCache =
     std::unordered_map<const osg::Image*, TextureCandidateSet>;
 
@@ -629,7 +643,8 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
                             MeshInfo& mesh_info,
                             const GlbBuildOptions& options,
                             bool enable_ktx2_candidates,
-                            TextureCandidateCache& texture_cache) {
+                            TextureCandidateCache& texture_cache,
+                            CompressionStatsC* build_stats = nullptr) {
     tinygltf::TinyGLTF gltf;
     tinygltf::Model model;
     tinygltf::Buffer buffer;
@@ -648,10 +663,131 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
         bool geometry_draco_compressed = false;
         const osgb_gltf_writer::Options writer_options{
             options.enable_simplify, options.enable_draco};
+        const std::size_t primitive_begin = model.meshes[0].primitives.size();
+        if (build_stats && options.enable_draco) {
+            const auto* positions = dynamic_cast<const osg::Vec3Array*>(
+                g->getVertexArray());
+            if (positions) {
+                for (unsigned int source_index = 0;
+                     source_index < g->getNumPrimitiveSets(); ++source_index) {
+                    const osg::PrimitiveSet* source =
+                        g->getPrimitiveSet(source_index);
+                    if (!source) continue;
+                    NormalizedPrimitive normalized;
+                    const PrimitiveConversionStatus status =
+                        ExtractTriangleIndices(
+                            source, positions->size(), normalized);
+                    // Unsupported/invalid topology never reaches the writer's
+                    // compression hook. Count that requested Draco decision
+                    // here; supported surfaces are counted exactly once by the
+                    // hook when their real candidate is constructed below.
+                    if (status == PrimitiveConversionStatus::Unsupported) {
+                        AddStat(build_stats->draco_attempted, 1);
+                        AddStat(build_stats->draco_unsupported, 1);
+                    } else if (status == PrimitiveConversionStatus::Invalid) {
+                        AddStat(build_stats->draco_attempted, 1);
+                        AddStat(build_stats->draco_invalid, 1);
+                    }
+                }
+            }
+        }
+        std::uint64_t adopted_draco_candidates = 0;
+        osgb_gltf_writer::CandidateHooks hooks;
+        const osgb_gltf_writer::CandidateHooks* hooks_ptr = nullptr;
+        if (build_stats) {
+            hooks_ptr = &hooks;
+            hooks.simplify =
+                [build_stats](const osg::Geometry& geometry,
+                              const NormalizedPrimitive& normalized,
+                              const SimplificationParams& params) {
+                    AddStat(build_stats->simplify_attempted, 1);
+                    PrimitiveSimplificationResult result =
+                        SimplifyPrimitiveCandidate(geometry, normalized, params);
+                    const auto* positions = dynamic_cast<const osg::Vec3Array*>(
+                        geometry.getVertexArray());
+                    // Mirror the writer's adoption boundary so malformed hook
+                    // output can never inflate the reported adopted count.
+                    const bool valid = positions && !result.indices.empty() &&
+                        result.indices.size() % 3 == 0 &&
+                        std::all_of(result.indices.begin(), result.indices.end(),
+                            [positions](std::uint32_t index) {
+                                return index < positions->size();
+                            });
+                    if (result.decision == SimplificationDecision::Adopted && valid) {
+                        AddStat(build_stats->simplify_adopted, 1);
+                    }
+                    return result;
+                };
+            hooks.compress =
+                [build_stats, &adopted_draco_candidates](
+                    const osg::Geometry& geometry,
+                    const std::vector<std::uint32_t>& indices,
+                    const DracoCompressionParams& params) {
+                    AddStat(build_stats->draco_attempted, 1);
+                    DracoPrimitiveResult result;
+                    try {
+                        result = CompressPrimitiveCandidate(
+                            geometry, indices, params);
+                    } catch (...) {
+                        // The writer would convert this exception to a local
+                        // EncodeFailed fallback. Do it inside the observing
+                        // hook so the same final behavior is retained and the
+                        // failure-reason counter cannot be skipped.
+                        result.decision = DracoDecision::EncodeFailed;
+                        AddStat(build_stats->draco_encode_failed, 1);
+                        return result;
+                    }
+                    switch (result.decision) {
+                    case DracoDecision::Adopted:
+                        AddStat(adopted_draco_candidates, 1);
+                        break;
+                    case DracoDecision::Unsupported:
+                        AddStat(build_stats->draco_unsupported, 1);
+                        break;
+                    case DracoDecision::Invalid:
+                        AddStat(build_stats->draco_invalid, 1);
+                        break;
+                    case DracoDecision::EncodeFailed:
+                        AddStat(build_stats->draco_encode_failed, 1);
+                        break;
+                    case DracoDecision::NoSizeBenefit:
+                        AddStat(build_stats->draco_no_size_benefit, 1);
+                        break;
+                    }
+                    return result;
+                };
+        }
         if (!osgb_gltf_writer::WriteGeometry(
                 *g, osgState, writer_options,
-                geometry_draco_compressed)) {
+                geometry_draco_compressed, hooks_ptr)) {
             return false;
+        }
+        if (build_stats) {
+            const std::size_t primitive_end = model.meshes[0].primitives.size();
+            AddStat(build_stats->primitives_total,
+                    ToStatBytes(primitive_end - primitive_begin));
+            std::uint64_t serialized_draco = 0;
+            for (std::size_t index = primitive_begin; index < primitive_end; ++index) {
+                const tinygltf::Primitive& primitive = model.meshes[0].primitives[index];
+                if (primitive.extensions.count("KHR_draco_mesh_compression") != 0) {
+                    AddStat(serialized_draco, 1);
+                }
+                const osg::PrimitiveSet* source = g->getPrimitiveSet(
+                    static_cast<unsigned int>(index - primitive_begin));
+                if (source && source->getMode() != GL_TRIANGLES &&
+                    primitive.mode == TINYGLTF_MODE_TRIANGLES &&
+                    (source->getMode() == GL_TRIANGLE_STRIP ||
+                     source->getMode() == GL_TRIANGLE_FAN ||
+                     source->getMode() == GL_QUADS ||
+                     source->getMode() == GL_QUAD_STRIP)) {
+                    AddStat(build_stats->topologies_converted, 1);
+                }
+            }
+            AddStat(build_stats->draco_adopted, serialized_draco);
+            if (adopted_draco_candidates > serialized_draco) {
+                AddStat(build_stats->draco_invalid,
+                        adopted_draco_candidates - serialized_draco);
+            }
         }
         has_draco_mesh = has_draco_mesh || geometry_draco_compressed;
         // update primitive material index
@@ -719,6 +855,30 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
             const EncodedTexture& encoded = options.enable_texture_compress
                                                 ? candidates->selected
                                                 : candidates->standard;
+
+            if (build_stats) {
+                AddStat(build_stats->estimated_standard_texture_bytes,
+                        candidates->estimated_standard_gpu_bytes);
+                AddStat(build_stats->estimated_selected_texture_bytes,
+                        options.enable_texture_compress
+                            ? candidates->estimated_selected_gpu_bytes
+                            : candidates->estimated_standard_gpu_bytes);
+                const std::uint64_t encoded_bytes =
+                    ToStatBytes(encoded.data.size());
+                // Format counts describe only the representation serialized
+                // into this complete candidate. Cached alternatives are not
+                // counted, so tile-level fallback cannot double-count KTX2.
+                if (encoded.mime_type == "image/jpeg") {
+                    AddStat(build_stats->jpeg_count, 1);
+                    AddStat(build_stats->jpeg_bytes, encoded_bytes);
+                } else if (encoded.mime_type == "image/png") {
+                    AddStat(build_stats->png_count, 1);
+                    AddStat(build_stats->png_bytes, encoded_bytes);
+                } else if (encoded.mime_type == "image/ktx2") {
+                    AddStat(build_stats->ktx2_count, 1);
+                    AddStat(build_stats->ktx2_bytes, encoded_bytes);
+                }
+            }
 
             buffer.data.insert(buffer.data.end(), encoded.data.begin(), encoded.data.end());
 
@@ -867,15 +1027,28 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff,
         texture_cache);
 }
 
-bool osgb2b3dm_buf(std::string path, std::string& b3dm_buf, TileBox& tile_box, int node_type, bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true)
+bool osgb2b3dm_buf(std::string path, std::string& b3dm_buf,
+                   TileBox& tile_box, int node_type,
+                   CompressionStatsC& tile_stats,
+                   bool enable_texture_compress = false,
+                   bool enable_meshopt = false, bool enable_draco = false,
+                   bool enable_unlit = true)
 {
     b3dm_buf.clear();
+    tile_stats = CompressionStatsC{};
     LoadedOsgTile loaded;
     // Cache lifetime is deliberately scoped to this tile. Its osg::Image keys
     // remain valid because loaded.root outlives both candidate builds.
     TextureCandidateCache texture_cache;
     const osgb_utils::B3dmBuildRequest request{
         enable_texture_compress, enable_meshopt, enable_draco, enable_unlit};
+    const bool optimization_requested = enable_texture_compress ||
+                                        enable_meshopt || enable_draco;
+    CompressionStatsC baseline_stats{};
+    CompressionStatsC optimized_stats{};
+    std::size_t baseline_complete_size = 0;
+    std::size_t optimized_complete_size = 0;
+    std::size_t build_index = 0;
 
     const osgb_utils::B3dmLoadCallback load = [&]() {
         return LoadOsgTile(path, node_type, loaded);
@@ -885,6 +1058,9 @@ bool osgb2b3dm_buf(std::string path, std::string& b3dm_buf, TileBox& tile_box, i
             bool enable_ktx2_candidates,
             std::string& glb,
             osgb_utils::B3dmBounds& bounds) {
+            const bool baseline_build = build_index++ == 0;
+            CompressionStatsC& candidate_stats = baseline_build
+                ? baseline_stats : optimized_stats;
             const GlbBuildOptions internal_options{
                 candidate_options.enable_texture_compress,
                 candidate_options.enable_simplify,
@@ -893,10 +1069,18 @@ bool osgb2b3dm_buf(std::string path, std::string& b3dm_buf, TileBox& tile_box, i
             MeshInfo mesh_info;
             if (!BuildGlbFromLoadedTile(
                     loaded, glb, mesh_info, internal_options,
-                    enable_ktx2_candidates, texture_cache) ||
+                    enable_ktx2_candidates, texture_cache,
+                    &candidate_stats) ||
                 mesh_info.min.size() != 3 || mesh_info.max.size() != 3) {
                 return false;
             }
+            // Measure the exact aligned B3DM candidate, not GLB payload or an
+            // asset estimate. BuildAndSelectB3dm independently wraps and
+            // validates the same GLB before choosing the final bytes.
+            std::string complete_b3dm;
+            if (!osgb_utils::WrapGlbAsB3dm(glb, complete_b3dm)) return false;
+            (baseline_build ? baseline_complete_size
+                            : optimized_complete_size) = complete_b3dm.size();
             bounds.min = {mesh_info.min[0], mesh_info.min[1], mesh_info.min[2]};
             bounds.max = {mesh_info.max[0], mesh_info.max[1], mesh_info.max[2]};
             return true;
@@ -909,6 +1093,18 @@ bool osgb2b3dm_buf(std::string path, std::string& b3dm_buf, TileBox& tile_box, i
             request, load, build_glb, selection)) {
         return false;
     }
+
+    const CompressionCandidateChoiceC stats_choice =
+        selection.choice == osgb_utils::B3dmCandidateChoice::Optimized
+            ? CompressionCandidateChoiceC::Optimized
+            : CompressionCandidateChoiceC::Baseline;
+    // All final tile accounting passes through the pure seam exercised by the
+    // utility regression target, including zero-byte optimized fallback.
+    tile_stats = BuildFinalTileCompressionStats(
+        baseline_stats, optimized_stats,
+        ToStatBytes(baseline_complete_size),
+        ToStatBytes(optimized_complete_size),
+        optimization_requested, stats_choice);
 
     // Even when optimized bytes win, bounding volume comes exclusively from
     // the baseline MeshInfo captured before simplification/quantization.
@@ -945,6 +1141,7 @@ enum class TileJobResult {
 
 TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_lvl,
                           std::uint64_t& local_sequence,
+                          CompressionStatsC& call_stats,
                           bool enable_texture_compress = false,
                           bool enable_meshopt = false,
                           bool enable_draco = false,
@@ -961,7 +1158,9 @@ TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_l
 
     if (tree.type > 0) {
         std::string b3dm_buf;
+        CompressionStatsC tile_stats{};
         if (!osgb2b3dm_buf(tree.file_name, b3dm_buf, tree.bbox, tree.type,
+                           tile_stats,
                            enable_texture_compress, enable_meshopt,
                            enable_draco, enable_unlit) || b3dm_buf.empty()) {
             LOG_E("Failed to build B3DM for %s", tree.file_name.c_str());
@@ -975,7 +1174,12 @@ TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_l
             tree.file_name, tree.type, local_sequence++);
         const std::filesystem::path out_file =
             std::filesystem::path(out_path) / tree.b3dm_name;
-        if (!write_file(out_file.string().c_str(), b3dm_buf.data(), b3dm_buf.size())) {
+        const bool write_succeeded = write_file(
+            out_file.string().c_str(), b3dm_buf.data(), b3dm_buf.size());
+        // Production and tests share the same commit boundary: failed writes
+        // never enter the per-FFI-call aggregate.
+        MergeTileStatsAfterWrite(call_stats, tile_stats, write_succeeded);
+        if (!write_succeeded) {
             LOG_E("Failed to write B3DM file: %s", out_file.string().c_str());
             tree.b3dm_name.clear();
             return TileJobResult::Failed;
@@ -987,6 +1191,7 @@ TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_l
     for (auto& child : tree.sub_nodes) {
         const TileJobResult child_result = do_tile_job(
             child, out_path, max_lvl, local_sequence,
+            call_stats,
             enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
         if (child_result == TileJobResult::Failed) {
             return TileJobResult::Failed;
@@ -1138,8 +1343,11 @@ osgb23dtile_path(const char* in_path, const char* out_path,
                     int max_lvl,
                     bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true,
                     bool skip_missing = false,
-                    double error_scale = 1.5)
+                    double error_scale = 1.5,
+                    CompressionStatsC* stats = nullptr)
 {
+    CompressionStatsC local_stats{};
+    CompressionStatsExportGuard export_stats(stats, local_stats);
     try {
         if (!in_path || !out_path || !box || !len ||
             !osgb_utils::IsValidErrorScale(error_scale)) {
@@ -1161,6 +1369,7 @@ osgb23dtile_path(const char* in_path, const char* out_path,
         std::uint64_t local_sequence = 0;
         const TileJobResult job_result = do_tile_job(
             root, out_path, max_lvl, local_sequence,
+            local_stats,
             enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
         if (job_result != TileJobResult::Success) {
             LOG_E("OSGB tile generation failed or all nodes were pruned: %s", in_path);
