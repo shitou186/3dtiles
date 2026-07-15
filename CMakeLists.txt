@@ -259,6 +259,37 @@ if(BUILD_MESH_PROCESSOR_TESTS)
         target_compile_options(test_gltf_validation PRIVATE -UNDEBUG)
     endif()
     add_test(NAME gltf_validation_regression COMMAND test_gltf_validation)
+
+    # Compile the same narrow primitive writer used by osgb23dtile.cpp. This
+    # target intentionally does not define TINYGLTF_IMPLEMENTATION or an STB
+    # implementation, because it only builds and validates in-memory models.
+    add_executable(test_osgb_gltf_writer
+        tests/test_osgb_gltf_writer.cpp
+        tests/stb_image_write_impl.cpp
+        src/osgb_gltf_writer.cpp
+        src/mesh_processor.cpp
+        src/gltf_validation.cpp
+    )
+    target_include_directories(test_osgb_gltf_writer PRIVATE
+        src
+        ${OSG_INCLUDE_DIR}
+        ${Stb_INCLUDE_DIR}
+        ${TINYGLTF_INCLUDE_DIRS}
+    )
+    target_link_libraries(test_osgb_gltf_writer PRIVATE
+        ${OSG_LIBRARIES}
+        ${OPENTHREADS_LIBRARY}
+        OpenGL::GL
+        basisu::basisu_encoder
+        draco::draco
+        meshoptimizer::meshoptimizer
+    )
+    if(MSVC)
+        target_compile_options(test_osgb_gltf_writer PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_osgb_gltf_writer PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME osgb_gltf_writer_regression COMMAND test_osgb_gltf_writer)
 endif()
 
 
