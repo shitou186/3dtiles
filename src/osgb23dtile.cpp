@@ -516,6 +516,7 @@ struct GlbBuildOptions {
     bool enable_simplify = false;
     bool enable_draco = false;
     bool enable_unlit = true;
+    bool write_y_up_root_transform = false;
 };
 
 struct LoadedOsgTile {
@@ -911,6 +912,8 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
     {
         tinygltf::Node node;
         node.mesh = 0;
+        osgb_utils::ConfigureGltfRootNodeForZUpSource(
+            node, options.write_y_up_root_transform);
         model.nodes.push_back(node);
     }
     // scene
@@ -1028,14 +1031,16 @@ bool osgb2glb_buf(std::string path, std::string& glb_buff,
                   bool enable_texture_compress = false,
                   bool enable_meshopt = false,
                   bool enable_draco = false,
-                  bool enable_unlit = true) {
+                  bool enable_unlit = true,
+                  bool write_y_up_root_transform = false) {
     LoadedOsgTile loaded;
     if (!LoadOsgTile(path, node_type, loaded)) {
         return false;
     }
     TextureCandidateCache texture_cache;
-    const GlbBuildOptions options{enable_texture_compress, enable_meshopt,
-                                  enable_draco, enable_unlit};
+    const GlbBuildOptions options{
+        enable_texture_compress, enable_meshopt, enable_draco, enable_unlit,
+        write_y_up_root_transform};
     return BuildGlbFromLoadedTile(
         loaded, glb_buff, mesh_info, options, enable_texture_compress,
         texture_cache);
@@ -1181,7 +1186,8 @@ TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_l
             MeshInfo mesh_info;
             if (!osgb2glb_buf(tree.file_name, tile_buf, mesh_info, tree.type,
                               enable_texture_compress, enable_meshopt,
-                              enable_draco, enable_unlit) || tile_buf.empty()) {
+                              enable_draco, enable_unlit, true) ||
+                tile_buf.empty()) {
                 LOG_W("GLB build failed for %s (degenerate tile, pruning)", tree.file_name.c_str());
                 return TileJobResult::Pruned;
             }
