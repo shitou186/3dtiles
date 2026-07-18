@@ -7,6 +7,6 @@
 /.idea/
 .DS_Store
 /.mimocode
-
+/.claude
 data
 output
