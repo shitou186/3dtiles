@@ -1185,6 +1185,8 @@ TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_l
                 LOG_W("GLB build failed for %s (degenerate tile, pruning)", tree.file_name.c_str());
                 return TileJobResult::Pruned;
             }
+            tree.bbox.min.assign(mesh_info.min.begin(), mesh_info.min.end());
+            tree.bbox.max.assign(mesh_info.max.begin(), mesh_info.max.end());
             if (tile_stats.baseline_b3dm_bytes == 0) {
                 tile_stats.baseline_b3dm_bytes = tile_buf.size();
                 tile_stats.final_b3dm_bytes = tile_buf.size();
