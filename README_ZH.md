@@ -7,6 +7,7 @@
 - **Osgb 转 3D-Tiles**: 将 OpenSceneGraph 二进制格式转换为 3D-Tiles 格式，为地理空间数据提供高效可视化
 - **Shapefile 转 3D-Tiles**: 将 Esri Shapefile 数据转换为 3D-Tiles，供网页基 3D 可视化使用
 - **FBX 转 3D-Tiles**: 将 FBX 模型转换为 3D-Tiles 格式
+- **3D Tiles 1.0/1.1 双版本支持**: 通过 `--tiles-version` 参数切换输出版本，1.1 输出原生 GLB 格式
 - **多平台支持**: 完整支持 Linux, macOS (Intel & Apple Silicon) 和 Windows
 - **混合栈**: 使用 Rust 处理 CLI/数据，C++ 处理高性能 3D 处理
 
@@ -337,6 +338,9 @@ _3dtile.exe -f osgb -i E:\osgb_path -o E:\out_path \
 # Shapefile：仅支持网格简化
 _3dtile.exe -f shape -i E:\Data\aa.shp -o E:\Data\aa \
   --height height --enable-simplify
+
+# 输出 3D Tiles 1.1 格式（GLB 原生瓦片，无 B3DM 包装）
+_3dtile.exe -f osgb -i E:\osgb_path -o E:\out_path --tiles-version 1.1
 ```
 
 ## ③ 参数说明
@@ -400,6 +404,15 @@ _3dtile.exe -f shape -i E:\Data\aa.shp -o E:\Data\aa \
   - **适用于：** 与 `--geoid` 配合使用
   - **示例：** `--geoid-path /path/to/geoids`
 
+- `--tiles-version <VERSION>` 3D Tiles 规范版本
+  设置输出的 3D Tiles 规范版本。
+  - **可选值：** `1.0`（默认）, `1.1`
+  - **1.0 模式：** 输出 B3DM 格式瓦片，tileset.json 中包含 `gltfUpAxis` 字段
+  - **1.1 模式：** 输出 GLB 格式瓦片（无 B3DM 包装），tileset.json 中不含 `gltfUpAxis`（已在 1.1 中弃用）
+  - **适用于：** osgb、shape、fbx 格式
+  - **示例：** `--tiles-version 1.1`
+  - **说明：** Cesium 等运行时同时支持两种版本，1.1 格式更符合最新规范
+
 - `-v, --verbose` 启用详细输出用于调试
 
 ### 优化参数（新增）
@@ -448,6 +461,7 @@ _3dtile.exe -f shape -i E:\Data\aa.shp -o E:\Data\aa \
 
 | 优化参数 | OSGB | Shapefile | GLTF | B3DM | FBX |
 |-------------------|------|-----------|------|------|-----|
+| `--tiles-version` | ✅ | ✅ | ❌ | ❌ | ✅ |
 | `--enable-lod` | ❌ | ✅ | ❌ | ❌ | ❌ |
 | `--enable-simplify` | ✅ | ✅ | ❌ | ❌ | ✅ |
 | `--enable-draco` | ✅ | ✅ | ❌ | ❌ | ✅ |

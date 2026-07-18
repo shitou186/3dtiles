@@ -11,6 +11,7 @@
 - **Osgb to 3D-Tiles**: Convert OpenSceneGraph Binary format to 3D-Tiles format for efficient geospatial data visualization
 - **Shapefile to 3D-Tiles**: Transform Esri Shapefile data to 3D-Tiles for web-based 3D visualization
 - **FBX to 3D-Tiles**: Convert FBX models to 3D-Tiles format
+- **3D Tiles 1.0/1.1 Dual Version Support**: Switch output version via `--tiles-version`, 1.1 outputs native GLB tiles
 - **Multi-platform Support**: Fully supported on Linux, macOS (Intel & Apple Silicon), and Windows
 - **Hybrid Stack**: Combines Rust for CLI/data handling with C++ for high-performance 3D processing
 
@@ -258,6 +259,9 @@ _3dtile.exe -f osgb -i E:\osgb_path -o E:\out_path \
 # Shapefile: Only supports mesh simplification
 _3dtile.exe -f shape -i E:\Data\aa.shp -o E:\Data\aa \
   --height height --enable-simplify
+
+# Output 3D Tiles 1.1 format (native GLB tiles, no B3DM wrapper)
+_3dtile.exe -f osgb -i E:\osgb_path -o E:\out_path --tiles-version 1.1
 ```
 
 ## ③ Command-Line Flags
@@ -301,6 +305,15 @@ _3dtile.exe -f shape -i E:\Data\aa.shp -o E:\Data\aa \
     2. Falls back to default path `/usr/local/share/GeographicLib/geoids`
   - **Applies to:** Used with `--geoid` option
   - **Example:** `--geoid-path /path/to/geoids`
+
+- `--tiles-version <VERSION>` - 3D Tiles specification version
+  Set the output 3D Tiles specification version.
+  - **Available values:** `1.0` (default), `1.1`
+  - **1.0 mode:** Outputs B3DM format tiles, tileset.json includes `gltfUpAxis` field
+  - **1.1 mode:** Outputs GLB format tiles (no B3DM wrapper), tileset.json omits `gltfUpAxis` (deprecated in 1.1)
+  - **Applies to:** osgb, shape, fbx formats
+  - **Example:** `--tiles-version 1.1`
+  - **Note:** Runtimes like Cesium support both versions; 1.1 aligns with the latest specification
 
 - `-v, --verbose` - Enable verbose output for debugging
 
@@ -350,6 +363,7 @@ _3dtile.exe -f shape -i E:\Data\aa.shp -o E:\Data\aa \
 
 | Optimization Flag | OSGB | Shapefile | GLTF | B3DM | FBX |
 |-------------------|------|-----------|------|------|-----|
+| `--tiles-version` | ✅ | ✅ | ❌ | ❌ | ✅ |
 | `--enable-lod` | ❌ | ✅ | ❌ | ❌ | ❌ |
 | `--enable-simplify` | ✅ | ✅ | ❌ | ❌ | ✅ |
 | `--enable-draco` | ✅ | ✅ | ❌ | ❌ | ✅ |
