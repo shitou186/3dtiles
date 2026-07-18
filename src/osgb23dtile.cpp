@@ -558,6 +558,7 @@ bool LoadOsgTile(const std::string& path, int node_type,
 
     osg::ref_ptr<osg::Node> root = osgDB::readNodeFiles(fileNames);
     if (!root.valid()) {
+        LOG_E("Failed to read OSGB file: %s", path.c_str());
         return false;
     }
 
@@ -575,6 +576,7 @@ bool LoadOsgTile(const std::string& path, int node_type,
         infoVisitor.texture_array = infoVisitor.other_texture_array;
     }
     if (infoVisitor.geometry_array.empty()) {
+        LOG_E("No geometry found in OSGB file: %s (node_type=%d)", path.c_str(), node_type);
         return false;
     }
 
@@ -658,6 +660,16 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
     for (auto g : loaded.geometries)
     {
         if (!g->getVertexArray() || g->getVertexArray()->getDataSize() == 0)
+            continue;
+        bool has_valid_primitive = false;
+        for (unsigned int pi = 0; pi < g->getNumPrimitiveSets(); ++pi) {
+            const auto* ps = g->getPrimitiveSet(pi);
+            if (ps && osgb_gltf_writer::HasPrimitiveContent(*ps)) {
+                has_valid_primitive = true;
+                break;
+            }
+        }
+        if (!has_valid_primitive)
             continue;
 
         bool geometry_draco_compressed = false;
@@ -770,8 +782,6 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
             model.meshes[0].primitives.size();
         const std::size_t emitted_count = primitive_end - primitive_begin;
         if (emitted_source_modes.size() != emitted_count) {
-            // Writer output and its source-mode ledger are one contract. Do
-            // not index either collection when that invariant is violated.
             return false;
         }
         if (build_stats) {
@@ -812,9 +822,6 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
             !osgb_gltf_writer::AssignMaterialToPrimitiveRange(
                 model, 0, primitive_begin, primitive_end,
                 material_index)) {
-            // A valid texture with an invalid emitted range is an internal
-            // bookkeeping error; failing is safer than emitting wrong material
-            // references or writing beyond the primitive vector.
             return false;
         }
     }
@@ -1003,10 +1010,15 @@ bool BuildGlbFromLoadedTile(const LoadedOsgTile& loaded,
     std::ostringstream ss;
     bool res = gltf.WriteGltfSceneToStream(&model, ss, false, true);
     if (!res) {
+        LOG_E("Failed to serialize glTF model");
         return false;
     }
     glb_buff = ss.str();
-    return osgb_utils::IsValidGlb(glb_buff);
+    if (!osgb_utils::IsValidGlb(glb_buff)) {
+        LOG_E("Invalid GLB output (size=%zu)", glb_buff.size());
+        return false;
+    }
+    return true;
 }
 
 // Standalone OSGB-to-GLB conversion still has one candidate, but it shares the
@@ -1147,7 +1159,8 @@ TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_l
                           bool enable_texture_compress = false,
                           bool enable_meshopt = false,
                           bool enable_draco = false,
-                          bool enable_unlit = true) {
+                          bool enable_unlit = true,
+                          const char* tiles_version = "1.0") {
     if (tree.file_name.empty()) {
         return TileJobResult::Failed;
     }
@@ -1159,30 +1172,44 @@ TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_l
     }
 
     if (tree.type > 0) {
-        std::string b3dm_buf;
+        const bool is_gltf = tiles_version && std::string(tiles_version) == "1.1";
+        std::string tile_buf;
         CompressionStatsC tile_stats{};
-        if (!osgb2b3dm_buf(tree.file_name, b3dm_buf, tree.bbox, tree.type,
-                           tile_stats,
-                           enable_texture_compress, enable_meshopt,
-                           enable_draco, enable_unlit) || b3dm_buf.empty()) {
-            LOG_E("Failed to build B3DM for %s", tree.file_name.c_str());
-            return TileJobResult::Failed;
+
+        if (is_gltf) {
+            // 1.1: output raw GLB, no B3DM wrapper
+            MeshInfo mesh_info;
+            if (!osgb2glb_buf(tree.file_name, tile_buf, mesh_info, tree.type,
+                              enable_texture_compress, enable_meshopt,
+                              enable_draco, enable_unlit) || tile_buf.empty()) {
+                LOG_W("GLB build failed for %s (degenerate tile, pruning)", tree.file_name.c_str());
+                return TileJobResult::Pruned;
+            }
+            if (tile_stats.baseline_b3dm_bytes == 0) {
+                tile_stats.baseline_b3dm_bytes = tile_buf.size();
+                tile_stats.final_b3dm_bytes = tile_buf.size();
+                tile_stats.tiles_total = 1;
+            }
+        } else {
+            // 1.0: wrap GLB in B3DM
+            if (!osgb2b3dm_buf(tree.file_name, tile_buf, tree.bbox, tree.type,
+                               tile_stats,
+                               enable_texture_compress, enable_meshopt,
+                               enable_draco, enable_unlit) || tile_buf.empty()) {
+                LOG_W("B3DM build failed for %s (degenerate tile, pruning)", tree.file_name.c_str());
+                return TileJobResult::Pruned;
+            }
         }
 
-        // The counter belongs to this one output directory and follows the
-        // deterministic depth-first tree order. Parallel conversion of sibling
-        // directories therefore cannot affect names in this tileset.
-        tree.b3dm_name = osgb_utils::MakeStableB3dmName(
-            tree.file_name, tree.type, local_sequence++);
+        tree.b3dm_name = osgb_utils::MakeStableTileName(
+            tree.file_name, tree.type, local_sequence++, is_gltf);
         const std::filesystem::path out_file =
             std::filesystem::path(out_path) / tree.b3dm_name;
         const bool write_succeeded = write_file(
-            out_file.string().c_str(), b3dm_buf.data(), b3dm_buf.size());
-        // Production and tests share the same commit boundary: failed writes
-        // never enter the per-FFI-call aggregate.
+            out_file.string().c_str(), tile_buf.data(), tile_buf.size());
         MergeTileStatsAfterWrite(call_stats, tile_stats, write_succeeded);
         if (!write_succeeded) {
-            LOG_E("Failed to write B3DM file: %s", out_file.string().c_str());
+            LOG_E("Failed to write tile file: %s", out_file.string().c_str());
             tree.b3dm_name.clear();
             return TileJobResult::Failed;
         }
@@ -1194,7 +1221,8 @@ TileJobResult do_tile_job(osg_tree& tree, const std::string& out_path, int max_l
         const TileJobResult child_result = do_tile_job(
             child, out_path, max_lvl, local_sequence,
             call_stats,
-            enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
+            enable_texture_compress, enable_meshopt, enable_draco, enable_unlit,
+            tiles_version);
         if (child_result == TileJobResult::Failed) {
             return TileJobResult::Failed;
         }
@@ -1346,7 +1374,8 @@ osgb23dtile_path(const char* in_path, const char* out_path,
                     bool enable_texture_compress = false, bool enable_meshopt = false, bool enable_draco = false, bool enable_unlit = true,
                     bool skip_missing = false,
                     double error_scale = 1.5,
-                    CompressionStatsC* stats = nullptr)
+                    CompressionStatsC* stats = nullptr,
+                    const char* tiles_version = "1.0")
 {
     CompressionStatsC local_stats{};
     CompressionStatsExportGuard export_stats(stats, local_stats);
@@ -1372,7 +1401,8 @@ osgb23dtile_path(const char* in_path, const char* out_path,
         const TileJobResult job_result = do_tile_job(
             root, out_path, max_lvl, local_sequence,
             local_stats,
-            enable_texture_compress, enable_meshopt, enable_draco, enable_unlit);
+            enable_texture_compress, enable_meshopt, enable_draco, enable_unlit,
+            tiles_version);
         if (job_result != TileJobResult::Success) {
             LOG_E("OSGB tile generation failed or all nodes were pruned: %s", in_path);
             return NULL;

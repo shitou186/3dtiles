@@ -46,6 +46,34 @@ std::string MakeStableB3dmName(std::string_view source_path,
     return name.str();
 }
 
+std::string MakeStableTileName(std::string_view source_path,
+                               int node_type,
+                               std::uint64_t sequence,
+                               bool is_gltf) {
+    const std::size_t separator = source_path.find_last_of("/\\");
+    std::string stem(source_path.substr(
+        separator == std::string_view::npos ? 0 : separator + 1));
+
+    const std::size_t extension = stem.find_last_of('.');
+    if (extension != std::string::npos) {
+        std::string suffix = stem.substr(extension);
+        std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (suffix == ".osgb") {
+            stem.resize(extension);
+        }
+    }
+
+    std::ostringstream name;
+    name << stem << '_' << std::setfill('0') << std::setw(4) << sequence;
+    if (node_type == 2) {
+        name << 'o';
+    }
+    name << (is_gltf ? ".glb" : ".b3dm");
+    return name.str();
+}
+
 bool WriteUint32LE(std::string& buffer,
                    std::size_t offset,
                    std::uint32_t value) noexcept {

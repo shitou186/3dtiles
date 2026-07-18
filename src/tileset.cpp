@@ -290,7 +290,9 @@ transform_c_with_enu_offset(double center_x, double center_y, double height_min,
 
 bool
 write_tileset_box(Transform* trans, Box& box, double geometricError,
-                    const char* b3dm_file, const char* json_file) {
+                    const char* b3dm_file, const char* json_file,
+                    const char* tiles_version) {
+    const bool is_gltf = tiles_version && std::string(tiles_version) == "1.1";
     std::vector<double> matrix;
     if (trans) {
         double lon_deg = trans->radian_x * 180.0 / pi;
@@ -298,9 +300,9 @@ write_tileset_box(Transform* trans, Box& box, double geometricError,
         matrix = transfrom_xyz(lon_deg, lat_deg, trans->min_height);
     }
     std::string json_txt = "{\"asset\": {\
-           \"version\": \"1.0\",\
-           \"gltfUpAxis\": \"Z\"\
-    },\
+           \"version\": \"" + std::string(tiles_version ? tiles_version : "1.0") + "\"" +
+           (is_gltf ? "" : ",\"gltfUpAxis\": \"Z\"") +
+    "},\
     \"geometricError\":";
     json_txt += std::to_string(geometricError);
     json_txt += ",\"root\": {";
@@ -341,8 +343,10 @@ bool write_tileset_region(
     Region& region,
     double geometricError,
     const char* b3dm_file,
-    const char* json_file)
+    const char* json_file,
+    const char* tiles_version)
 {
+    const bool is_gltf = tiles_version && std::string(tiles_version) == "1.1";
     std::vector<double> matrix;
     if (trans) {
         double lon_deg = trans->radian_x * 180.0 / pi;
@@ -350,9 +354,9 @@ bool write_tileset_region(
         matrix = transfrom_xyz(lon_deg, lat_deg, trans->min_height);
     }
     std::string json_txt = "{\"asset\": {\
-           \"version\": \"1.0\",\
-           \"gltfUpAxis\": \"Z\"\
-    },\
+           \"version\": \"" + std::string(tiles_version ? tiles_version : "1.0") + "\"" +
+           (is_gltf ? "" : ",\"gltfUpAxis\": \"Z\"") +
+    "},\
     \"geometricError\":";
     json_txt += std::to_string(geometricError);
     json_txt += ",\"root\": {";
@@ -393,7 +397,9 @@ bool write_tileset_region(
 bool
 write_tileset(double radian_x, double radian_y,
             double tile_w, double tile_h, double height_min, double height_max,
-            double geometricError, const char* filename, const char* full_path) {
+            double geometricError, const char* filename, const char* full_path,
+            const char* tiles_version) {
+    const bool is_gltf = tiles_version && std::string(tiles_version) == "1.1";
     double ellipsod_a = 40680631590769;
     double ellipsod_b = 40680631590769;
     double ellipsod_c = 40408299984661.4;
@@ -442,9 +448,9 @@ write_tileset(double radian_x, double radian_y,
     double center_z = half_z;
 
     std::string json_txt = "{\"asset\": {\
-        \"version\": \"0.0\",\
-        \"gltfUpAxis\": \"Y\"\
-    },\
+        \"version\": \"" + std::string(tiles_version ? tiles_version : "1.0") + "\"" +
+        (is_gltf ? "" : ",\"gltfUpAxis\": \"Z\"") +
+    "},\
     \"geometricError\":";
     json_txt += std::to_string(geometricError);
     json_txt += ",\"root\": {\

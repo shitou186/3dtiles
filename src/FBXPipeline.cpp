@@ -2027,27 +2027,40 @@ std::pair<std::string, osg::BoundingBoxd> FBXPipeline::createB3DM(const std::vec
         batchTableJson[key] = values;
     }
 
-    // Skip writing B3DM if no mesh content was generated
+    // Skip writing if no mesh content was generated
     if (tileStats.triangle_count == 0 || model.meshes.empty()) {
-        LOG_I("Tile %s: no content generated, skip B3DM", tileName.c_str());
+        LOG_I("Tile %s: no content generated, skip tile", tileName.c_str());
         return {"", contentBox};
     }
 
-    // 2. Create B3DM wrapping GLB
-    std::string filename = tileName + ".b3dm";
+    const bool is_gltf = settings.tilesVersion == "1.1";
+    std::string filename = tileName + (is_gltf ? ".glb" : ".b3dm");
     std::string fullPath = (fs::path(tilePath) / filename).string();
-
-    std::ofstream outfile(fullPath, std::ios::binary);
-    if (!outfile) {
-        LOG_E("Failed to create B3DM file: %s", fullPath.c_str());
-        return {"", contentBox};
-    }
 
     // Serialize GLB to memory
     tinygltf::TinyGLTF gltf;
     std::stringstream ss;
     gltf.WriteGltfSceneToStream(&model, ss, false, true); // pretty=false, binary=true
     std::string glbData = ss.str();
+
+    if (is_gltf) {
+        // 1.1: output raw GLB
+        std::ofstream outfile(fullPath, std::ios::binary);
+        if (!outfile) {
+            LOG_E("Failed to create GLB file: %s", fullPath.c_str());
+            return {"", contentBox};
+        }
+        outfile.write(glbData.data(), glbData.size());
+        outfile.close();
+        return {filename, contentBox};
+    }
+
+    // 1.0: Create B3DM wrapping GLB
+    std::ofstream outfile(fullPath, std::ios::binary);
+    if (!outfile) {
+        LOG_E("Failed to create B3DM file: %s", fullPath.c_str());
+        return {"", contentBox};
+    }
 
     // Create Feature Table JSON
     json featureTable;
@@ -2168,10 +2181,11 @@ std::string FBXPipeline::createI3DM(MeshInstanceInfo* meshInfo, const std::vecto
 
 void FBXPipeline::writeTilesetJson(const std::string& basePath, const osg::BoundingBox& globalBounds, const nlohmann::json& rootContent) {
     json tileset;
-    tileset["asset"] = {
-        {"version", "1.0"},
-        {"gltfUpAxis", "Z"} // OSG/FBX usually Z-up or we converted
-    };
+    const bool is_gltf = settings.tilesVersion == "1.1";
+    tileset["asset"] = { {"version", settings.tilesVersion} };
+    if (!is_gltf) {
+        tileset["asset"]["gltfUpAxis"] = "Z";
+    }
 
     // Use geometric error from root content if available, otherwise fallback to global bounds
     double geometricError = 0.0;
@@ -2448,7 +2462,8 @@ extern "C" void* fbx23dtile(
     bool enable_unlit,
     double longitude,
     double latitude,
-    double height
+    double height,
+    const char* tiles_version
 ) {
     std::string input(in_path);
     std::string output(out_path);
@@ -2465,6 +2480,7 @@ extern "C" void* fbx23dtile(
     settings.longitude = longitude;
     settings.latitude = latitude;
     settings.height = height;
+    settings.tilesVersion = tiles_version ? tiles_version : "1.0";
 
     FBXPipeline pipeline(settings);
     pipeline.run();

@@ -17,6 +17,7 @@ extern "C" {
         longitude: f64,
         latitude: f64,
         height: f64,
+        tiles_version: *const u8,
     ) -> *mut libc::c_void;
 }
 
@@ -31,9 +32,11 @@ pub fn convert_fbx(
     longitude: f64,
     latitude: f64,
     height: f64,
+    tiles_version: &str,
 ) -> Result<(), Box<dyn Error>> {
     let in_path = str_to_vec_c(in_file);
     let out_path = str_to_vec_c(out_dir);
+    let version_ptr = str_to_vec_c(tiles_version);
 
     // Create output directory
     fs::create_dir_all(out_dir)?;
@@ -56,6 +59,7 @@ pub fn convert_fbx(
             longitude,
             latitude,
             height,
+            version_ptr.as_ptr(),
         );
 
         if out_ptr.is_null() {

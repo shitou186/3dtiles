@@ -321,6 +321,14 @@ fn main() {
             .help("Set the path to geoid data files (egm96-5.pgm, etc.). Default: GEOGRAPHICLIB_GEOID_PATH env or /usr/local/share/GeographicLib/geoids")
             .num_args(1),
         )
+        .arg(
+            Arg::new("tiles-version")
+                .long("tiles-version")
+                .help("3D Tiles specification version: 1.0 outputs B3DM, 1.1 outputs GLB")
+                .value_parser(["1.0", "1.1"])
+                .default_value("1.0")
+                .num_args(1),
+        )
         )
         .get_matches();
 
@@ -378,6 +386,10 @@ fn main() {
     let enable_lod = matches.get_flag("enable-lod");
     let enable_unlit = matches.get_flag("enable-unlit");
     let skip_missing = matches.get_flag("skip-missing");
+    let tiles_version = matches
+        .get_one::<String>("tiles-version")
+        .map(|s| s.as_str())
+        .unwrap_or("1.0");
 
     if matches.get_flag("verbose") {
         info!("set program versose on");
@@ -433,6 +445,7 @@ fn main() {
                 true,
                 skip_missing,
                 error_scale,
+                tiles_version,
             ) {
                 error!("{}", message);
                 std::process::exit(1);
@@ -446,6 +459,7 @@ fn main() {
                 enable_lod,
                 enable_simplify,
                 enable_draco,
+                tiles_version,
             );
         }
         "gltf" => {
@@ -467,6 +481,7 @@ fn main() {
                 lat_val,
                 lon_val,
                 alt_val,
+                tiles_version,
             );
         }
         _ => {
@@ -487,6 +502,7 @@ fn convert_fbx_cmd(
     lat: Option<f64>,
     lon: Option<f64>,
     height: Option<f64>,
+    tiles_version: &str,
 ) {
     use serde_json::Value;
 
@@ -541,6 +557,7 @@ fn convert_fbx_cmd(
         longitude,
         latitude,
         height_f,
+        tiles_version,
     ) {
         error!("FBX conversion failed: {}", e);
     } else {
@@ -633,6 +650,7 @@ fn convert_osgb(
     enable_unlit: bool,
     skip_missing: bool,
     cli_error_scale: Option<f64>,
+    tiles_version: &str,
 ) -> Result<(), String> {
     use std::fs::File;
     use std::io::prelude::*;
@@ -883,7 +901,7 @@ fn convert_osgb(
     let conversion_result = osgb::osgb_batch_convert(
         &dir, &dir_dest, max_lvl,
         center_x, center_y, trans_region,
-        enu_offset, origin_height, enable_texture_compress, enable_simplify, enable_draco, enable_unlit, skip_missing, error_scale)
+        enu_offset, origin_height, enable_texture_compress, enable_simplify, enable_draco, enable_unlit, skip_missing, error_scale, tiles_version)
         .map_err(|error| error.to_string());
     unsafe { fun_c::cleanup_global_resources(); }
     conversion_result?;
@@ -900,6 +918,7 @@ fn convert_shapefile(
     enable_lod: bool,
     enable_simplify: bool,
     enable_draco: bool,
+    tiles_version: &str,
 ) {
     if height.is_empty() {
         error!("you must set the height field by --height xxx");
@@ -914,6 +933,7 @@ fn convert_shapefile(
         enable_lod,
         enable_simplify,
         enable_draco,
+        tiles_version,
     );
     if !ret {
         error!("convert shapefile failed");

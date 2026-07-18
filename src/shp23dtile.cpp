@@ -304,7 +304,8 @@ static bool write_node_tileset(const TileMeta& node,
                                const std::string& dest_root,
                                int min_z_root,
                                double global_center_lon,
-                               double global_center_lat) {
+                               double global_center_lat,
+                               const char* tiles_version = "1.0") {
     double center_lon = (node.bbox.minx + node.bbox.maxx) * 0.5;
     double center_lat = (node.bbox.miny + node.bbox.maxy) * 0.5;
     double width_deg = (node.bbox.maxx - node.bbox.minx);
@@ -323,7 +324,11 @@ static bool write_node_tileset(const TileMeta& node,
     double center_offset_y = lati_to_meter(degree2rad(center_lat - global_center_lat));
 
     nlohmann::json root;
-    root["asset"] = { {"version", "1.0"}, {"gltfUpAxis", "Z"} };
+    const bool is_gltf = tiles_version && std::string(tiles_version) == "1.1";
+    root["asset"] = { {"version", tiles_version ? tiles_version : "1.0"} };
+    if (!is_gltf) {
+        root["asset"]["gltfUpAxis"] = "Z";
+    }
     root["geometricError"] = node.geometric_error;
 
     nlohmann::json root_node;
@@ -392,7 +397,8 @@ static bool write_node_tileset(const TileMeta& node,
 static void build_hierarchical_tilesets(const std::vector<TileMeta>& leaves,
                                         const std::string& dest_root,
                                         double global_center_lon,
-                                        double global_center_lat) {
+                                        double global_center_lat,
+                                        const char* tiles_version = "1.0") {
     constexpr int MAX_LEVELS = 4; // root + 3 levels of depth to keep hierarchy shallow
     if (leaves.empty()) return;
 
@@ -425,7 +431,7 @@ static void build_hierarchical_tilesets(const std::vector<TileMeta>& leaves,
 
         nodes[encode_key(root.z, root.x, root.y)] = root;
 
-        write_node_tileset(root, nodes, dest_root, root.z, global_center_lon, global_center_lat);
+        write_node_tileset(root, nodes, dest_root, root.z, global_center_lon, global_center_lat, tiles_version);
         return;
     }
 
@@ -588,7 +594,7 @@ static void build_hierarchical_tilesets(const std::vector<TileMeta>& leaves,
     });
 
     for (const auto& parent : parents) {
-        write_node_tileset(parent, nodes, dest_root, min_z_all, global_center_lon, global_center_lat);
+        write_node_tileset(parent, nodes, dest_root, min_z_all, global_center_lon, global_center_lat, tiles_version);
     }
 }
 
@@ -1164,7 +1170,9 @@ shp23dtile(const ShapeConversionParams* params)
 
             auto make_filename = [&](size_t idx) {
                 std::string prefix = name_prefix.empty() ? "" : name_prefix + "_";
-                return std::string("content_") + prefix + "lod" + std::to_string(idx) + ".b3dm";
+                const char* tv = params->tiles_version ? params->tiles_version : "1.0";
+                const bool use_glb = std::string(tv) == "1.1";
+                return std::string("content_") + prefix + "lod" + std::to_string(idx) + (use_glb ? ".glb" : ".b3dm");
             };
 
             auto push_lod_output = [&](size_t idx,
@@ -1174,10 +1182,17 @@ shp23dtile(const ShapeConversionParams* params)
                                        std::optional<DracoCompressionParams> lvl_draco,
                                        double lvl_ratio) {
                 std::string filename = make_filename(idx);
-                std::filesystem::path b3dm_rel = leaf_dir / filename;
-                std::filesystem::path b3dm_full = std::filesystem::path(dest) / b3dm_rel;
-                std::string b3dm_buf = make_b3dm(meshes, true, lvl_enable_simplify, lvl_simplify, lvl_enable_draco, lvl_draco);
-                write_file(b3dm_full.string().c_str(), b3dm_buf.data(), b3dm_buf.size());
+                std::filesystem::path tile_rel = leaf_dir / filename;
+                std::filesystem::path tile_full = std::filesystem::path(dest) / tile_rel;
+                const char* tv = params->tiles_version ? params->tiles_version : "1.0";
+                const bool use_glb = std::string(tv) == "1.1";
+                std::string tile_buf;
+                if (use_glb) {
+                    tile_buf = make_polymesh(meshes, lvl_enable_simplify, lvl_simplify, lvl_enable_draco, lvl_draco);
+                } else {
+                    tile_buf = make_b3dm(meshes, true, lvl_enable_simplify, lvl_simplify, lvl_enable_draco, lvl_draco);
+                }
+                write_file(tile_full.string().c_str(), tile_buf.data(), tile_buf.size());
 
                 lod_names.push_back(filename);
                 double span_z = std::max(tile_z_m, 5.0); // avoid near-zero vertical span
@@ -1263,7 +1278,12 @@ shp23dtile(const ShapeConversionParams* params)
             leaf_root_ge = res.second > 0 ? res.second : ge;
 
         nlohmann::json leaf;
-        leaf["asset"] = { {"version", "1.0"}, {"gltfUpAxis", "Z"} };
+        const char* tv = params->tiles_version ? params->tiles_version : "1.0";
+        const bool leaf_is_gltf = std::string(tv) == "1.1";
+        leaf["asset"] = { {"version", tv} };
+        if (!leaf_is_gltf) {
+            leaf["asset"]["gltfUpAxis"] = "Z";
+        }
         leaf["geometricError"] = leaf_root_ge;
         leaf["root"] = leaf_root_node;
 
@@ -1290,7 +1310,8 @@ shp23dtile(const ShapeConversionParams* params)
         OGRCoordinateTransformation::DestroyCT(g_shp_coord_transform);
         g_shp_coord_transform = nullptr;
     }
-    build_hierarchical_tilesets(leaf_tiles, dest, g_shp_center_lon, g_shp_center_lat);
+    build_hierarchical_tilesets(leaf_tiles, dest, g_shp_center_lon, g_shp_center_lat,
+                               params->tiles_version ? params->tiles_version : "1.0");
     return true;
 }
 

@@ -29,6 +29,9 @@ struct PipelineSettings {
     bool enableUnlit = false; // Enable KHR_materials_unlit
     std::vector<float> lodRatios = {1.0f, 0.5f, 0.25f}; // Default LOD ratios (Fine to Coarse)
 
+    // 3D Tiles version ("1.0" or "1.1")
+    std::string tilesVersion = "1.0";
+
     // Geolocation (Origin)
     double longitude = 0.0;
     double latitude = 0.0;

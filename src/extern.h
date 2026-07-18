@@ -67,20 +67,23 @@ bool write_tileset_region(
 	Region& region,
 	double geometricError,
 	const char* b3dm_file,
-	const char* json_file);
+	const char* json_file,
+	const char* tiles_version = "1.0");
 
 bool write_tileset_box(
 	Transform* trans, Box& box,
 	double geometricError,
 	const char* b3dm_file,
-	const char* json_file);
+	const char* json_file,
+	const char* tiles_version = "1.0");
 
 bool write_tileset(
 	double longti, double lati,
 	double tile_w, double tile_h,
 	double height_min, double height_max,
 	double geometricError,
-	const char* filename, const char* full_path
+	const char* filename, const char* full_path,
+	const char* tiles_version = "1.0"
 	) ;
 
 extern "C" {

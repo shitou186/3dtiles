@@ -28,6 +28,9 @@ struct ShapeConversionParams {
     // Feature flags
     enable_lod: bool,
 
+    // 3D Tiles version ("1.0" or "1.1")
+    tiles_version: *const c_char,
+
     // Draco and Simplification settings
     draco_compression_params: DracoCompressionParams,
     simplify_params: SimplificationParams,
@@ -131,11 +134,13 @@ pub fn shape_batch_convert(
     enable_lod: bool,
     enable_simplify: bool,
     enable_draco: bool,
+    tiles_version: &str,
 ) -> bool {
     unsafe {
         let source_vec = CString::new(from).unwrap();
         let dest_vec = CString::new(to).unwrap();
         let height_vec = CString::new(height).unwrap();
+        let version_vec = CString::new(tiles_version).unwrap();
 
         // Create params structure
         let params = ShapeConversionParams {
@@ -146,6 +151,9 @@ pub fn shape_batch_convert(
 
             // Feature flags
             enable_lod,
+
+            // 3D Tiles version
+            tiles_version: version_vec.as_ptr(),
 
             // Draco and Simplification settings
             draco_compression_params: DracoCompressionParams {
@@ -176,11 +184,13 @@ pub fn shape_batch_convert(
         }
         // meger the tile
         // minx,miny,maxx,maxy
+        let is_gltf = tiles_version == "1.1";
+        let mut asset = json!({ "version": tiles_version });
+        if !is_gltf {
+            asset["gltfUpAxis"] = json!("Z");
+        }
         let mut tileset_json = json!({
-            "asset":{
-                "version":"1.0",
-                "gltfUpAxis":"Z"
-            },
+            "asset": asset,
             "geometricError":0,
             "root":{
                 "refine":"REPLACE",

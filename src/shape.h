@@ -13,6 +13,9 @@ struct ShapeConversionParams {
   // Feature flags
   bool enable_lod;                   // Whether to enable LOD (uses default config)
 
+  // 3D Tiles version ("1.0" or "1.1")
+  const char *tiles_version;
+
   // Draco and Simplification settings
   DracoCompressionParams draco_compression_params;
   SimplificationParams simplify_params;

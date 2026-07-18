@@ -55,6 +55,11 @@ std::string MakeStableB3dmName(std::string_view source_path,
                                int node_type,
                                std::uint64_t sequence);
 
+std::string MakeStableTileName(std::string_view source_path,
+                               int node_type,
+                               std::uint64_t sequence,
+                               bool is_gltf);
+
 bool WriteUint32LE(std::string& buffer,
                    std::size_t offset,
                    std::uint32_t value) noexcept;

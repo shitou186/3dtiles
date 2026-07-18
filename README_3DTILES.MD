@@ -1,50 +1,296 @@
-# OSGB 转 3D Tiles：自适应压缩说明
+# 3D Tiles Converter 项目结构文档
 
-本项目的 OSGB 转换支持网格简化、Draco 几何压缩和 KTX2 纹理压缩。三项能力默认关闭；启用后采用“生成候选、验证候选、按最终字节选择”的策略，优化失败不会直接使整个瓦片失败。
+## 项目概述
 
-## 命令行参数
+3D Tiles Converter 是一个高效的 3D 地理空间数据转换工具集，支持将多种 3D 格式（OSGB、Shapefile、FBX 等）转换为 3D Tiles 格式，用于 Web 端三维可视化。
 
-### `--enable-simplify`
+## 技术栈
 
-为受支持的面 primitive 生成网格简化候选。每个 primitive 独立处理：拓扑不支持、索引或属性无效、简化失败，或者简化后没有收益时，只让当前 primitive 回退到原始几何；同一瓦片内的其他 primitive 仍可继续优化。该参数不会改变 `--skip-missing`、坐标转换、瓦片层级或几何误差的语义。
+- **混合架构**: Rust + C++
+  - Rust: CLI 处理、数据序列化、流程控制
+  - C++: 高性能 3D 数据处理、格式转换
+- **构建系统**: Cargo (Rust) + CMake (C++)
+- **依赖管理**: vcpkg (C++ 依赖) + Cargo (Rust 依赖)
 
-### `--enable-draco`
+## 目录结构
 
-为每个可压缩 primitive 独立生成 Draco 候选。编码失败、数据无效或没有体积收益时，仅当前 primitive 使用未压缩表示；只有最终实际采用 Draco 的 primitive 才会声明 `KHR_draco_mesh_compression`。客户端若要渲染被采用的 Draco 候选，必须支持该扩展。
-
-### `--enable-texture-compress`
-
-在保留标准纹理候选的同时生成 KTX2 候选。无透明通道的标准候选为 JPEG，有透明通道的标准候选为 PNG；KTX2 只有在编码有效且完整编码字节数不大于对应 JPEG/PNG 时才会被采用，否则自动回退到标准纹理。只有最终实际采用 KTX2 的纹理才会声明 `KHR_texture_basisu`，因此开启参数不代表每张纹理都会输出为 KTX2。
-
-## 完整瓦片回退保证
-
-只要任一上述优化参数启用，每个瓦片都会从同一份已加载的 OSGB 场景生成两个完整候选：
-
-1. 当前项目基线候选：不简化、不使用 Draco，纹理使用 JPEG/PNG。
-2. 优化候选：按命令行参数应用局部简化、Draco 和自适应 KTX2。
-
-项目会验证完整、对齐后的 B3DM，而不是只比较某个 Draco 数据块或纹理数据块。优化 B3DM 仅在结构有效且最终字节数不大于基线 B3DM 时采用；优化候选无效、构建失败或体积更大时，整个瓦片回退到当前项目生成的基线候选。基线候选本身无效仍属于转换错误，不会被优化回退掩盖。
-
-这一保证以单个 B3DM 为单位，不依赖其他转换项目，也不拿外部项目输出作为基准。坐标、包围体和 tileset 层级继续使用基线构建结果。
-
-## 性能与内存代价
-
-自适应选择需要构建并比较候选，因此开启优化后转换耗时通常会增加。单个瓦片选择期间，内存中最多同时保留基线和优化两个完整 B3DM 候选；聚合日志中的 `peak candidate bytes` 记录两者合计字节数的峰值。纹理标准候选会在同一瓦片的两次构建之间复用，但这不消除双候选的峰值内存开销。
-
-转换结束时会输出一次聚合摘要，包括基线/最终 B3DM 字节数、优化采用和整瓦片回退数量、primitive 简化与 Draco 统计、JPEG/PNG/KTX2 数量和字节数、耗时、候选峰值字节数，以及明确标为 `estimated` 的纹理解码内存估算。
-
-## 示例
-
-```bash
-# 仅生成当前项目基线输出
-./target/debug/_3dtile -f osgb -i /path/to/osgb -o /path/to/baseline --skip-missing
-
-# 启用全部自适应优化
-./target/debug/_3dtile -f osgb -i /path/to/osgb -o /path/to/optimized \
-  --enable-simplify \
-  --enable-draco \
-  --enable-texture-compress \
-  --skip-missing
+```
+3dtiles/
+├── .cargo/                    # Cargo 配置
+├── .devcontainer/             # Dev Container 配置
+├── .github/                   # GitHub Actions 配置
+│   └── workflows/             # CI/CD 工作流
+│       ├── build.yml          # 通用构建流程
+│       ├── linux.yml          # Linux 构建
+│       ├── macOS-arm64.yml    # macOS ARM64 构建
+│       ├── macOS-intel.yml    # macOS Intel 构建
+│       ├── release.yml        # 发布流程
+│       └── windows.yml        # Windows 构建
+├── .vscode/                   # VSCode 配置
+│   ├── settings.json          # 编辑器设置
+│   ├── c_cpp_properties.json  # C/C++ 配置
+│   ├── launch.json            # 调试配置
+│   └── tasks.json             # 任务配置
+├── data/                      # 测试数据
+│   └── test/
+│       └── test.osgb          # 测试用 OSGB 文件
+├── docs/                      # 文档
+│   └── coordinate_system_refactor.md
+├── geoids/                    # 大地水准面数据
+│   └── geoids/
+│       ├── egm96-5.pgm        # EGM96 大地水准面模型
+│       ├── egm96-5.pgm.aux.xml
+│       └── egm96-5.wld
+├── src/                       # 源代码目录
+│   ├── main.rs                # Rust 入口，CLI 解析
+│   ├── common.rs              # 公共工具函数
+│   ├── fbx.rs                 # FBX 格式转换 Rust 接口
+│   ├── osgb.rs                # OSGB 格式转换 Rust 接口
+│   ├── shape.rs               # Shapefile 格式转换 Rust 接口
+│   ├── fun_c.rs               # C++ FFI 函数声明
+│   ├── fbx.cpp                # FBX 格式转换 C++ 实现
+│   ├── fbx.h                  # FBX 头文件
+│   ├── FBXPipeline.cpp        # FBX 处理管道
+│   ├── FBXPipeline.h
+│   ├── osgb23dtile.cpp        # OSGB 转 3D Tiles C++ 实现
+│   ├── shp23dtile.cpp         # Shapefile 转 3D Tiles C++ 实现
+│   ├── tileset.cpp            # Tileset 生成
+│   ├── mesh_processor.cpp     # 网格处理
+│   ├── mesh_processor.h
+│   ├── coordinate_system.cpp  # 坐标系处理
+│   ├── coordinate_system.h
+│   ├── coordinate_transformer.cpp  # 坐标转换器
+│   ├── coordinate_transformer.h
+│   ├── GeoidHeight.cpp        # 大地水准面高度计算
+│   ├── GeoidHeight.h
+│   ├── attribute_storage.cpp  # 属性存储
+│   ├── attribute_storage.h
+│   ├── lod_pipeline.cpp       # LOD 处理管道
+│   ├── lod_pipeline.h
+│   ├── dxt_img.cpp            # DXT 纹理处理
+│   ├── dxt_img.h
+│   ├── extern.h               # 外部依赖头文件
+│   ├── osg_fix.h              # OSG 兼容性修复
+│   └── shape.h                # Shape 定义
+├── tests/                     # 测试目录
+│   ├── test_coordinate_system.cpp  # 坐标系单元测试
+│   └── e2e/                   # 端到端测试
+│       └── 3dtiles-viewer/    # 3D Tiles 查看器 (Vue.js)
+│           ├── src/
+│           │   ├── App.vue    # 主应用组件
+│           │   ├── main.ts    # 入口文件
+│           │   ├── components/
+│           │   │   ├── 3d-viewer/
+│           │   │   │   └── Viewer3D.vue
+│           │   │   └── controls/
+│           │   │       ├── FeatureInfo.vue
+│           │   │       ├── InspectorPanel.vue
+│           │   │       └── ViewerToolbar.vue
+│           │   ├── composables/
+│           │   │   ├── useCamera.ts
+│           │   │   ├── useFeaturePicking.ts
+│           │   │   ├── usePerformance.ts
+│           │   │   ├── useTileset.ts
+│           │   │   └── useViewer3D.ts
+│           │   ├── config/
+│           │   │   └── tilesets.config.ts
+│           │   └── types/
+│           │       ├── global.d.ts
+│           │       ├── index.ts
+│           │       ├── inspector.d.ts
+│           │       ├── tileset.d.ts
+│           │       └── viewer3d.d.ts
+│           ├── package.json
+│           ├── vite.config.ts
+│           └── tsconfig.json
+├── thirdparty/                # 第三方库
+│   ├── base64/                # Base64 编解码
+│   └── ufbx/                  # FBX 文件解析库
+├── vs/                        # Visual Studio 项目文件
+│   ├── vs.sln
+│   └── vs/
+├── index.html                 # 简单的 3D Tiles 预览页面
+├── CMakeLists.txt             # CMake 构建配置
+├── Cargo.toml                 # Rust 项目配置
+├── build.rs                   # Cargo 构建脚本
+├── vcpkg.json                 # vcpkg 依赖配置
+├── vcpkg-configuration.json   # vcpkg 版本配置
+├── Dockerfile                 # Docker 构建文件
+├── build-dockerfile.sh        # Docker 构建脚本
+└── matrix.xlsx                # 转换矩阵参考
 ```
 
-`--skip-missing` 只跳过缺失的 PagedLOD 文件；必需源数据无效、基线 B3DM 无效等错误仍会导致转换失败。
+## 核心模块关系
+
+### 1. Rust 层 (CLI + 流程控制)
+
+```
+main.rs (入口)
+    ├── osgb.rs (OSGB 转换接口)
+    ├── shape.rs (Shapefile 转换接口)
+    ├── fbx.rs (FBX 转换接口)
+    └── fun_c.rs (C++ FFI 声明)
+```
+
+### 2. C++ 层 (高性能处理)
+
+```
+核心转换模块:
+├── osgb23dtile.cpp      # OSGB -> 3D Tiles
+├── shp23dtile.cpp       # Shapefile -> 3D Tiles
+├── fbx.cpp              # FBX -> glTF
+└── tileset.cpp          # Tileset JSON 生成
+
+网格处理:
+├── mesh_processor.cpp   # 网格优化/简化
+├── lod_pipeline.cpp     # LOD 生成
+└── dxt_img.cpp          # 纹理压缩
+
+坐标系处理:
+├── coordinate_system.cpp      # 坐标系定义
+├── coordinate_transformer.cpp # 坐标转换
+└── GeoidHeight.cpp            # 大地水准面计算
+
+属性处理:
+└── attribute_storage.cpp # 属性数据存储
+```
+
+### 3. 数据流
+
+```
+输入格式                    处理流程                    输出格式
+─────────                  ─────────                  ─────────
+OSGB ──────────┐
+               ├─→ osgb23dtile.cpp ─→ mesh_processor ─→ 3D Tiles
+Shapefile ─────┤
+               ├─→ shp23dtile.cpp ─→ mesh_optimizer ─→ 3D Tiles
+FBX ───────────┤
+               └─→ fbx.cpp ─→ FBXPipeline ─→ glTF/GLB
+```
+
+## 主要功能模块
+
+### 1. OSGB 转 3D Tiles
+
+- **入口**: `src/osgb.rs` -> `src/osgb23dtile.cpp`
+- **功能**: 倾斜摄影数据转换
+- **优化**: 支持网格简化、Draco 压缩、KTX2 纹理压缩
+
+### 2. Shapefile 转 3D Tiles
+
+- **入口**: `src/shape.rs` -> `src/shp23dtile.cpp`
+- **功能**: 矢量面数据转换为 3D 建筑
+- **优化**: 支持 LOD、网格简化、Draco 压缩
+
+### 3. FBX 转 glTF/GLB
+
+- **入口**: `src/fbx.rs` -> `src/fbx.cpp`
+- **功能**: FBX 模型转换
+- **特性**: 支持 PBR 材质、地理定位
+
+### 4. 坐标系转换
+
+- **模块**: `coordinate_system.cpp`, `coordinate_transformer.cpp`
+- **功能**: 多种坐标系支持 (WGS84、CGCS2000 等)
+
+### 5. 大地水准面计算
+
+- **模块**: `GeoidHeight.cpp`
+- **功能**: 正高与椭球高转换 (EGM84/EGM96/EGM2008)
+
+## 依赖关系
+
+### C++ 依赖 (vcpkg)
+
+- **OpenSceneGraph**: OSGB 文件读取
+- **GDAL**: 地理数据处理
+- **Draco**: 网格压缩
+- **meshoptimizer**: 网格优化
+- **basisu**: KTX2 纹理压缩
+- **nlohmann-json**: JSON 处理
+- **Eigen3**: 矩阵运算
+- **GeographicLib**: 大地水准面计算
+
+### Rust 依赖
+
+- **clap**: 命令行参数解析
+- **serde/serde_json**: JSON 序列化
+- **rayon**: 并行处理
+- **log/env_logger**: 日志
+
+## 构建与运行
+
+### 1. 环境准备
+
+```bash
+# 安装 Rust
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 安装 vcpkg
+git clone https://github.com/Microsoft/vcpkg.git
+cd vcpkg && ./bootstrap-vcpkg.sh
+export VCPKG_ROOT=$(pwd)
+
+# 安装系统依赖 (Linux)
+sudo apt-get install -y build-essential libgl1-mesa-dev libglu1-mesa-dev
+```
+
+### 2. 编译
+
+```bash
+cargo build --release
+```
+
+### 3. 使用
+
+```bash
+# OSGB 转 3D Tiles
+./target/release/_3dtile -f osgb -i /path/to/osgb -o /path/to/output
+
+# Shapefile 转 3D Tiles
+./target/release/_3dtile -f shape -i /path/to/data.shp -o /path/to/output --height height_field
+
+# FBX 转 glTF
+./target/release/_3dtile -f fbx -i /path/to/model.fbx -o /path/to/output
+```
+
+## 调试
+
+### VSCode 调试
+
+1. 安装 C/C++ 和 CodeLLDB 扩展
+2. 使用 `.vscode/launch.json` 中的调试配置
+3. 按 F5 启动调试
+
+### 命令行调试
+
+```bash
+# Debug 构建
+cargo build
+
+# 运行测试
+cargo test
+```
+
+## 测试
+
+### 单元测试
+
+```bash
+# 运行 C++ 测试
+cd build && ctest
+```
+
+### 端到端测试
+
+```bash
+cd tests/e2e/3dtiles-viewer
+npm install
+npm run dev
+```
+
+## 相关资源
+
+- [3D Tiles 规范](https://github.com/CesiumGS/3d-tiles)
+- [glTF 规范](https://github.com/KhronosGroup/glTF)
+- [OpenSceneGraph](http://www.openscenegraph.org/)

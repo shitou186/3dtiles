@@ -155,6 +155,7 @@ extern "C" {
         skip_missing: bool,
         error_scale: f64,
         stats: *mut CompressionStats,
+        tiles_version: *const u8,
     ) -> *mut libc::c_void;
 
     pub fn osgb2glb(name_in: *const u8, name_out: *const u8) -> bool;
@@ -213,6 +214,7 @@ pub fn osgb_batch_convert(
     enable_unlit: bool,
     skip_missing: bool,
     error_scale: f64,
+    tiles_version: &str,
 ) -> Result<(), Box<dyn Error>> {
     use std::fs::File;
     let batch_started = std::time::Instant::now();
@@ -298,6 +300,7 @@ pub fn osgb_batch_convert(
             let mut json_len = 0i32;
             let in_ptr = str_to_vec_c(&info.in_dir);
             let out_ptr = str_to_vec_c(&info.out_dir);
+            let version_ptr = str_to_vec_c(tiles_version);
             let out_ptr = osgb23dtile_path(
                 in_ptr.as_ptr(),
                 out_ptr.as_ptr(),
@@ -313,6 +316,7 @@ pub fn osgb_batch_convert(
                 skip_missing,
                 error_scale,
                 (&mut stats) as *mut CompressionStats,
+                version_ptr.as_ptr(),
             );
             let (json, conversion_error) = if out_ptr.is_null() {
                 let message = format!("failed: {}", info.in_dir);
@@ -424,12 +428,14 @@ pub fn osgb_batch_convert(
             transform_c(center_x, center_y, tras_height, trans_vec.as_mut_ptr());
         }
     }
+    let is_gltf = tiles_version == "1.1";
+    let mut asset = json!({ "version": tiles_version });
+    if !is_gltf {
+        asset["gltfUpAxis"] = json!("Z");
+    }
     let mut root_json = json!(
         {
-            "asset": {
-                "version": "1.0",
-                "gltfUpAxis": "Z"
-            },
+            "asset": asset,
             "geometricError": root_geometric_error,
             "root" : {
                 "transform" : trans_vec,
@@ -470,11 +476,12 @@ pub fn osgb_batch_convert(
             .as_array_mut()
             .ok_or("internal root tileset children field is not an array")?
             .push(tile_object);
+        let mut sub_asset = json!({ "version": tiles_version });
+        if !is_gltf {
+            sub_asset["gltfUpAxis"] = json!("Z");
+        }
         let sub_tile = json!({
-            "asset": {
-                "version": "1.0",
-                "gltfUpAxis":"Z"
-            },
+            "asset": sub_asset,
             "geometricError": tile_geometric_error,
             "root": json_val
         }
@@ -702,7 +709,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         osgb_batch_convert(
             input, output, None, 0.0, 0.0, None, None, None,
-            false, false, false, true, skip_missing, 1.5,
+            false, false, false, true, skip_missing, 1.5, "1.0",
         )
     }
 
