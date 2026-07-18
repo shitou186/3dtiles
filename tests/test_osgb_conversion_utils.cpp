@@ -798,6 +798,52 @@ void percent_encodes_b3dm_uri_path_segments_without_changing_names() {
 }
 
 
+std::array<double, 3> transform_point(
+    const std::vector<double>& matrix,
+    const std::array<double, 3>& point) {
+    assert(matrix.size() == 16);
+    return {
+        matrix[0] * point[0] + matrix[4] * point[1] +
+            matrix[8] * point[2] + matrix[12],
+        matrix[1] * point[0] + matrix[5] * point[1] +
+            matrix[9] * point[2] + matrix[13],
+        matrix[2] * point[0] + matrix[6] * point[1] +
+            matrix[10] * point[2] + matrix[14],
+    };
+}
+
+void direct_gltf_root_node_cancels_the_runtime_y_up_to_z_up_transform() {
+    tinygltf::Node node;
+    osgb_utils::ConfigureGltfRootNodeForZUpSource(node, true);
+
+    const std::vector<double> expected = {
+        1.0, 0.0,  0.0, 0.0,
+        0.0, 0.0, -1.0, 0.0,
+        0.0, 1.0,  0.0, 0.0,
+        0.0, 0.0,  0.0, 1.0,
+    };
+    assert(node.matrix == expected);
+
+    const std::vector<double> runtime_y_up_to_z_up = {
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, -1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    };
+    const std::array<double, 3> source = {84.7766, 23.2691, 108.929};
+    const auto gltf_point = transform_point(node.matrix, source);
+    const auto tile_point = transform_point(runtime_y_up_to_z_up, gltf_point);
+    for (std::size_t axis = 0; axis < source.size(); ++axis) {
+        assert(std::abs(tile_point[axis] - source[axis]) < 1e-12);
+    }
+}
+
+void legacy_gltf_root_node_keeps_the_existing_z_up_convention() {
+    tinygltf::Node node;
+    osgb_utils::ConfigureGltfRootNodeForZUpSource(node, false);
+    assert(node.matrix.empty());
+}
+
 void rejects_textured_material_without_required_texcoords() {
     tinygltf::Model model;
     model.textures.resize(1);
@@ -842,6 +888,8 @@ int main() {
     b3dm_wrapper_pads_inside_the_final_glb_chunk();
     b3dm_wrapper_does_not_overpad_the_final_bin_chunk();
     percent_encodes_b3dm_uri_path_segments_without_changing_names();
+    direct_gltf_root_node_cancels_the_runtime_y_up_to_z_up_transform();
+    legacy_gltf_root_node_keeps_the_existing_z_up_convention();
     rejects_textured_material_without_required_texcoords();
     return 0;
 }

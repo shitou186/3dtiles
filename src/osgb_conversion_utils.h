@@ -9,6 +9,7 @@
 
 namespace tinygltf {
 class Model;
+class Node;
 }
 
 namespace osgb_utils {
@@ -50,6 +51,12 @@ constexpr bool ShouldAbortConversion(OsgbBuildStatus status) noexcept {
 }
 
 bool IsValidErrorScale(double value) noexcept;
+
+// Source vertices remain Z-up. Direct 3D Tiles 1.1 glTF content needs this
+// root transform so glTF is Y-up before the runtime converts it back to Z-up.
+void ConfigureGltfRootNodeForZUpSource(
+    tinygltf::Node& node,
+    bool write_y_up_transform);
 
 std::string MakeStableB3dmName(std::string_view source_path,
                                int node_type,

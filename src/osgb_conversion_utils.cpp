@@ -19,6 +19,21 @@ bool IsValidErrorScale(double value) noexcept {
     return std::isfinite(value) && value >= 1.0;
 }
 
+void ConfigureGltfRootNodeForZUpSource(
+    tinygltf::Node& node,
+    bool write_y_up_transform) {
+    node.matrix.clear();
+    if (!write_y_up_transform) {
+        return;
+    }
+    node.matrix = {
+        1.0, 0.0,  0.0, 0.0,
+        0.0, 0.0, -1.0, 0.0,
+        0.0, 1.0,  0.0, 0.0,
+        0.0, 0.0,  0.0, 1.0,
+    };
+}
+
 std::string MakeStableB3dmName(std::string_view source_path,
                                int node_type,
                                std::uint64_t sequence) {
